@@ -366,22 +366,39 @@ export async function createApp() {
   function apiKeyAuth(req, res, next) {
     const key = req.headers['x-api-key']
     if (!key) return res.status(401).json({ error: 'Missing X-API-Key header' })
-    const entry = findApiKeyByHash(hashApiKey(key))
+    const entry = findApiKeyByHash(hashApiKey(String(key)))
     if (!entry) return res.status(401).json({ error: 'Invalid API key' })
+    // Une clé peut avoir une date d'expiration ; sans date, elle dure jusqu'à sa suppression.
+    if (entry.expiresAt && entry.expiresAt <= Date.now()) return res.status(401).json({ error: 'API key expired' })
     // Une clé API n'a jamais accès qu'aux images (voir /api/images, /api/images/:filename,
     // /uploads/:filename) — c'est le contrat pour les intégrations externes comme AbView.
     req.authViaApiKey = true
     next()
   }
 
+  // Authentification par en-tête uniquement : jeton « Authorization: Bearer … » ou clé « X-API-Key ».
   function anyAuth(req, res, next) {
     const h = req.headers.authorization
     if (h?.startsWith('Bearer ')) return jwtAuth(req, res, next)
-    // Allow the JWT via query param for <img>/<video>/<audio> src (can't set headers)
-    if (req.query.token) { req.headers.authorization = `Bearer ${req.query.token}`; return jwtAuth(req, res, next) }
-    // Allow API key via query param for <img src="...?key=xxx"> (screensaver, etc.)
-    if (req.query.key && !req.headers['x-api-key']) req.headers['x-api-key'] = req.query.key
     return apiKeyAuth(req, res, next)
+  }
+
+  // Les fichiers (/uploads/:filename) sont les seules requêtes qui viennent de balises <img>/<video>/<iframe>, lesquelles
+  // ne peuvent pas envoyer d'en-tête : ils acceptent donc en plus la clé d'API dans l'adresse (?key=, lecture seule des
+  // images) et, pendant la transition vers le cookie de média, l'ancien jeton dans l'adresse (?token=). Aucune autre
+  // route n'accepte rien dans l'adresse.
+  const URL_TOKEN_JUSQUA = process.env.ACCEPT_URL_TOKEN === 'false' ? 0 : Date.now() + 24 * 60 * 60 * 1000
+  function uploadAuth(req, res, next) {
+    if (req.headers.authorization?.startsWith('Bearer ') || req.headers['x-api-key']) return anyAuth(req, res, next)
+    if (typeof req.query.token === 'string' && req.query.token && Date.now() < URL_TOKEN_JUSQUA) {
+      req.headers.authorization = `Bearer ${req.query.token}`
+      return jwtAuth(req, res, next)
+    }
+    if (typeof req.query.key === 'string' && req.query.key) {
+      req.headers['x-api-key'] = req.query.key
+      return apiKeyAuth(req, res, next)
+    }
+    return anyAuth(req, res, next)
   }
 
   // ── Auth ─────────────────────────────────────────────────────────────────────
@@ -502,7 +519,7 @@ export async function createApp() {
   // ── Clés API (gestion réservée à l'utilisateur connecté — jamais via clé API) ──
   app.get('/api/keys', jwtAuth, (_req, res) => {
     const keys = [...apiKeys.values()]
-      .map(({ id, name, createdAt }) => ({ id, name, createdAt }))
+      .map(({ id, name, createdAt, expiresAt }) => ({ id, name, createdAt, expiresAt: expiresAt ?? null }))
       .sort((a, b) => b.createdAt - a.createdAt)
     res.json({ keys })
   })
@@ -510,13 +527,19 @@ export async function createApp() {
   app.post('/api/keys', jwtAuth, async (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : ''
     if (!name) return res.status(400).json({ error: 'name required' })
+    // Expiration facultative, en jours (1 à 3650) ; sans elle la clé dure jusqu'à sa suppression.
+    const jours = req.body?.expiresInDays
+    if (jours !== undefined && jours !== null && (!Number.isInteger(jours) || jours < 1 || jours > 3650)) {
+      return res.status(400).json({ error: 'expiresInDays : entier de 1 à 3650 attendu' })
+    }
     const id = randomUUID()
     const key = `abf_${randomBytes(32).toString('hex')}`
     const createdAt = Date.now()
-    apiKeys.set(id, { id, name, keyHash: hashApiKey(key), createdAt })
+    const expiresAt = jours ? createdAt + jours * 24 * 60 * 60 * 1000 : null
+    apiKeys.set(id, { id, name, keyHash: hashApiKey(key), createdAt, ...(expiresAt ? { expiresAt } : {}) })
     await saveApiKeys()
     // La clé en clair n'est retournée qu'ici, une seule fois.
-    res.status(201).json({ id, name, key, createdAt })
+    res.status(201).json({ id, name, key, createdAt, expiresAt })
   })
 
   app.delete('/api/keys/:id', jwtAuth, async (req, res) => {
@@ -541,7 +564,7 @@ export async function createApp() {
   app.get('/api/health', (_req, res) => res.json({ status: 'ok', ts: Date.now() }))
 
   // ── Static uploads (auth required) ──────────────────────────────────────────
-  app.get('/uploads/:filename', anyAuth, async (req, res) => {
+  app.get('/uploads/:filename', uploadAuth, async (req, res) => {
     const filename = safeName(req.params.filename)
     if (!filename) return res.status(404).end()
     const exists = await Promise.resolve(storage.exists(filename))
