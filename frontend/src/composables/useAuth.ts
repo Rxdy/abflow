@@ -68,9 +68,16 @@ export function useAuth() {
     await router.push({ name: 'login', query: expired ? { expired: '1' } : {} })
   }
 
+  /** Coupe tous les accès (cet appareil et les autres) : il faut ensuite se reconnecter avec le mot de passe partout. */
+  async function logoutAll(): Promise<void> {
+    await ensureFreshToken()
+    try { await fetch('/api/auth/logout-all', { method: 'POST', headers: authHeaders() }) } catch { /* hors ligne */ }
+    await logout()
+  }
+
   function authHeaders(): Record<string, string> {
     return token.value ? { Authorization: `Bearer ${token.value}` } : {}
   }
 
-  return { token, login, logout, authHeaders }
+  return { token, login, logout, logoutAll, authHeaders }
 }
