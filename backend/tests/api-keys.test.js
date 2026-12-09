@@ -1,4 +1,4 @@
-import { describe, test, before, after } from 'node:test'
+import { describe, test, before, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import request from 'supertest'
 import { makeTestApp } from './helpers/testApp.js'
@@ -151,5 +151,70 @@ describe('API key auth — images-only contract', () => {
     const video = list.body.images.find(f => f.fileType === 'video')
     const res = await request(ctx.app).get(`/api/images/${video.filename}`).set('X-API-Key', apiKey)
     assert.equal(res.status, 404)
+  })
+})
+
+// ── Audit #39 : ce que la clé et le jeton ont le droit de faire dans l'adresse ──────────────────────────────────────
+describe('clé API et jeton dans l’adresse', () => {
+  let ctx, auth, filename, apiKey
+
+  before(async () => {
+    ctx = await makeTestApp()
+    const login = await request(ctx.app).post('/api/auth/login').send({ username: 'admin', password: 'testpass123' })
+    auth = { Authorization: `Bearer ${login.body.token}` }
+    const up = await request(ctx.app).post('/api/images/upload').set(auth)
+      .attach('file', Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'), 'p.png')
+    filename = up.body.filename
+    const created = await request(ctx.app).post('/api/keys').set(auth).send({ name: 'test' })
+    apiKey = created.body.key
+  })
+  after(() => ctx.cleanup())
+
+  test('?key= ne marche que pour lire un fichier, plus sur la liste ni sur les statistiques', async () => {
+    assert.equal((await request(ctx.app).get(`/uploads/${filename}?key=${apiKey}`)).status, 200)
+    assert.equal((await request(ctx.app).get(`/api/images?key=${apiKey}`)).status, 401)
+    assert.equal((await request(ctx.app).get(`/api/images/${filename}?key=${apiKey}`)).status, 401)
+    assert.equal((await request(ctx.app).get(`/api/stats?key=${apiKey}`)).status, 401)
+    // l'en-tête continue de marcher partout où la clé est permise
+    assert.equal((await request(ctx.app).get('/api/images').set('X-API-Key', apiKey)).status, 200)
+  })
+
+  test('?token= ne marche plus que pour lire un fichier, jamais comme jeton d’API', async () => {
+    const jeton = auth.Authorization.slice(7)
+    assert.equal((await request(ctx.app).get(`/api/images?token=${jeton}`)).status, 401)
+    assert.equal((await request(ctx.app).delete(`/api/images/${filename}?token=${jeton}`)).status, 401)
+    assert.equal((await request(ctx.app).post(`/api/keys?token=${jeton}`).send({ name: 'x' })).status, 401)
+  })
+
+  test('une valeur en tableau (?key=a&key=b) est refusée sans erreur', async () => {
+    assert.equal((await request(ctx.app).get(`/uploads/${filename}?key=a&key=b`)).status, 401)
+    assert.equal((await request(ctx.app).get(`/uploads/${filename}?token=a&token=b`)).status, 401)
+  })
+
+  test('une clé peut avoir une date d’expiration, passée laquelle elle est refusée', async () => {
+    const res = await request(ctx.app).post('/api/keys').set(auth).send({ name: 'courte', expiresInDays: 1 })
+    assert.equal(res.status, 201)
+    assert.ok(res.body.expiresAt > Date.now() && res.body.expiresAt <= Date.now() + 86_400_000 + 1000)
+    assert.equal((await request(ctx.app).get('/api/images').set('X-API-Key', res.body.key)).status, 200)
+
+    const liste = await request(ctx.app).get('/api/keys').set(auth)
+    assert.equal(liste.body.keys.find((k) => k.id === res.body.id).expiresAt, res.body.expiresAt)
+    assert.equal(liste.body.keys.find((k) => k.name === 'test').expiresAt, null)
+  })
+
+  test('une clé arrivée à expiration est refusée en en-tête comme dans l’adresse', async () => {
+    const res = await request(ctx.app).post('/api/keys').set(auth).send({ name: 'perimee', expiresInDays: 1 })
+    const apres = Date.now() + 2 * 86_400_000
+    mock.timers.enable({ apis: ['Date'], now: apres })
+    try {
+      assert.equal((await request(ctx.app).get('/api/images').set('X-API-Key', res.body.key)).status, 401)
+      assert.equal((await request(ctx.app).get(`/uploads/${filename}?key=${res.body.key}`)).status, 401)
+    } finally { mock.timers.reset() }
+  })
+
+  test('une durée d’expiration invalide est refusée (400)', async () => {
+    for (const expiresInDays of [0, -1, 3651, 1.5, '7', {}]) {
+      assert.equal((await request(ctx.app).post('/api/keys').set(auth).send({ name: 'x', expiresInDays })).status, 400)
+    }
   })
 })
