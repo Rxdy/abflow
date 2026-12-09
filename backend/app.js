@@ -91,6 +91,7 @@ async function readExif(filePath) {
 }
 
 const SHARE_DEFAULT_TTL = 24 * 60 * 60 * 1000 // 24h
+const SHARE_MAX_TTL = 7 * 24 * 60 * 60 * 1000 // 7 jours
 const BLOCKED_MIME = /^(application\/(x-msdownload|x-sh|x-bat|x-msdos-program|x-executable|java-archive)|text\/x-shellscript)$/i
 const BLOCKED_EXT  = /\.(exe|sh|bat|cmd|com|msi|dll|vbs|ps1|php|php3|php5|phtml|jsp|jspx|asp|aspx|cgi|pl|py|rb|jar|war|ear|class)$/i
 
@@ -212,7 +213,7 @@ export async function createApp() {
     })
   }
 
-  // ── Share tokens (in-memory, survivent au redémarrage) ──────────────────────
+  // ── Share tokens (en mémoire : un redémarrage du serveur les efface, les liens cessent alors de marcher) ──
   const shareTokens = new Map() // token → { filename, expiresAt }
 
   function pruneExpired() {
@@ -226,6 +227,27 @@ export async function createApp() {
   // indéfiniment (fuite lente). `unref()` pour ne pas empêcher le process de
   // s'arrêter proprement (utile notamment dans les tests).
   setInterval(pruneExpired, 60 * 60 * 1000).unref()
+
+  // ── Fichiers servis ─────────────────────────────────────────────────────────
+  // Seuls les contenus passifs (images, vidéos, sons, PDF) s'affichent dans la page. Tout le reste (SVG, HTML, texte,
+  // documents, archives…) est servi en téléchargement et isolé (CSP sandbox) : un fichier envoyé ne doit jamais pouvoir
+  // exécuter de script sous le domaine d'abflow (hameçonnage, vol de session), y compris via un lien de partage public.
+  function estPassif(filename) {
+    const type = getFileType(filename)
+    if (type === 'image') return !/\.svg$/i.test(filename)
+    return type === 'video' || type === 'audio' || /\.pdf$/i.test(filename)
+  }
+
+  async function servir(res, filename) {
+    // Type explicite : le stockage SFTP, lui, n'en envoie aucun.
+    res.type(path.extname(filename))
+    if (!estPassif(filename)) {
+      const nom = String(fileMeta.get(filename)?.originalName ?? filename).replace(/[^\w.\- ]+/g, '_').slice(0, 150) || 'fichier'
+      res.setHeader('Content-Disposition', `attachment; filename="${nom}"`)
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'")
+    }
+    await Promise.resolve(storage.pipe(filename, res))
+  }
 
   // ── App ─────────────────────────────────────────────────────────────────────
   const app = express()
@@ -525,7 +547,7 @@ export async function createApp() {
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).end()
     if (req.authViaApiKey && getFileType(filename) !== 'image') return res.status(404).end()
-    await Promise.resolve(storage.pipe(filename, res))
+    await servir(res, filename)
   })
 
   // ── Upload ───────────────────────────────────────────────────────────────────
@@ -600,10 +622,28 @@ export async function createApp() {
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     pruneExpired()
-    const ttl = Math.min(parseInt(req.body?.ttlMs ?? SHARE_DEFAULT_TTL, 10), 7 * 24 * 60 * 60 * 1000)
+    // Une durée qui n'est pas un nombre positif donnait NaN : le lien n'expirait jamais.
+    const demande = req.body?.ttlMs
+    if (demande !== undefined && (typeof demande !== 'number' || !Number.isFinite(demande) || demande <= 0)) {
+      return res.status(400).json({ error: 'ttlMs : nombre positif attendu' })
+    }
+    const ttl = Math.min(demande ?? SHARE_DEFAULT_TTL, SHARE_MAX_TTL)
     const token = randomUUID()
-    shareTokens.set(token, { filename, expiresAt: Date.now() + ttl })
-    res.json({ token, expiresAt: Date.now() + ttl, url: `/share/${token}` })
+    const expiresAt = Date.now() + ttl
+    shareTokens.set(token, { filename, expiresAt })
+    res.json({ token, expiresAt, url: `/share/${token}` })
+  })
+
+  // Liens de partage actifs, et révocation d'un lien.
+  app.get('/api/share', jwtAuth, (_req, res) => {
+    pruneExpired()
+    const links = [...shareTokens].map(([token, e]) => ({ token, filename: e.filename, expiresAt: e.expiresAt, url: `/share/${token}` }))
+    res.json({ links })
+  })
+
+  app.delete('/api/share/:token', jwtAuth, (req, res) => {
+    if (!shareTokens.delete(req.params.token)) return res.status(404).json({ error: 'Not found' })
+    res.status(204).end()
   })
 
   app.get('/share/:token', async (req, res) => {
@@ -614,7 +654,7 @@ export async function createApp() {
     if (!filename) return res.status(404).end()
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).end()
-    await Promise.resolve(storage.pipe(filename, res))
+    await servir(res, filename)
   })
 
   // ── Error handler ────────────────────────────────────────────────────────────
