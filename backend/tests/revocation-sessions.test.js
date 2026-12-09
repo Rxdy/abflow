@@ -57,7 +57,9 @@ describe('révocation des sessions', () => {
       const ancien = jwt.sign({ username: 'admin' }, SECRET, { expiresIn: '1h', algorithm: 'HS256' }) // avant le correctif
       assert.equal((await request(autre.app).get('/api/stats').set({ Authorization: `Bearer ${ancien}` })).status, 200)
 
-      assert.equal((await request(autre.app).post('/api/auth/logout-all').set({ Authorization: `Bearer ${a.body.token}` })).status, 204)
+      const tout = await request(autre.app).post('/api/auth/logout-all').set({ Authorization: `Bearer ${a.body.token}` })
+      assert.equal(tout.status, 204)
+      assert.equal(tout.headers['clear-site-data'], '"cache"') // le navigateur vide aussi son cache de photos
 
       for (const cookie of [valeur(cookieDe(a)), valeur(cookieDe(b))]) {
         assert.equal((await request(autre.app).post('/api/auth/refresh').set('Cookie', cookie)).status, 401)
