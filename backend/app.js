@@ -38,6 +38,39 @@ function hashFile(filePath) {
   })
 }
 
+// Nom de fichier reçu du client : un simple nom, sans dossier et sans point initial. Les fichiers internes
+// (.api-keys.json, .file-meta.json, .display-names.json…) vivent dans le même dossier que les photos : ils ne
+// doivent jamais pouvoir être lus, supprimés ni partagés par un nom venu de l'extérieur.
+export function safeName(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 255) return null
+  if (raw !== path.basename(raw) || raw.includes('\\') || raw.includes('\0') || raw.startsWith('.')) return null
+  return raw
+}
+
+// Dimensions d'une image à partir du début du fichier seulement : lire une image entière en mémoire (jusqu'à 200 Mo)
+// dépasse la limite du conteneur. On essaie 512 Ko, puis 4 Mo pour les fichiers à gros bloc EXIF.
+const ENTETE_OCTETS = [512 * 1024, 4 * 1024 * 1024]
+async function dimensionsDepuis(lireDebut) {
+  for (const n of ENTETE_OCTETS) {
+    const buf = await lireDebut(n)
+    try {
+      const dim = imageSize(buf)
+      if (dim.width && dim.height) return { width: dim.width, height: dim.height }
+    } catch { /* en-tête incomplet ou format non supporté */ }
+    if (buf.length < n) break // le fichier entier a été lu : inutile de réessayer
+  }
+  return null
+}
+
+async function lireDebutLocal(filePath, n) {
+  const fh = await fs.open(filePath, 'r')
+  try {
+    const buf = Buffer.alloc(n)
+    const { bytesRead } = await fh.read(buf, 0, n, 0)
+    return buf.subarray(0, bytesRead)
+  } finally { await fh.close() }
+}
+
 // Modèle d'appareil + date de prise de vue réelle, jamais la position GPS —
 // `pick` ne fait lire à exifr que les blocs nécessaires aux tags demandés,
 // donc le bloc GPS n'est même jamais parsé (pas juste filtré après coup).
@@ -196,6 +229,16 @@ export async function createApp() {
 
   // ── App ─────────────────────────────────────────────────────────────────────
   const app = express()
+  // Express 4 ne rattrape pas les promesses rejetées des routes async : une erreur imprévue arrêtait tout le
+  // processus. On enveloppe chaque gestionnaire pour que l'erreur aille au gestionnaire d'erreurs final.
+  const envelopper = (fn) => (fn.length === 4 ? fn : (req, res, next) => {
+    try { Promise.resolve(fn(req, res, next)).catch(next) } catch (err) { next(err) }
+  })
+  for (const methode of ['get', 'post', 'patch', 'delete', 'put']) {
+    const original = app[methode].bind(app)
+    // app.get('réglage') avec un seul argument lit un réglage d'Express : on n'y touche pas.
+    app[methode] = (...args) => (args.length < 2 ? original(...args) : original(args[0], ...args.slice(1).map(envelopper)))
+  }
   // Un seul hop de proxy en prod (Traefik) — nécessaire pour que
   // express-rate-limit et req.ip lisent le bon client derrière X-Forwarded-For.
   app.set('trust proxy', 1)
@@ -322,7 +365,10 @@ export async function createApp() {
   // ── Auth ─────────────────────────────────────────────────────────────────────
   app.post('/api/auth/login', loginLimiter, async (req, res) => {
     const { username, password } = req.body ?? {}
-    if (!username || !password) return res.status(400).json({ error: 'Missing credentials' })
+    // Des valeurs qui ne sont pas du texte (nombre, objet…) faisaient échouer bcrypt et arrêtaient le serveur.
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password || password.length > 1000) {
+      return res.status(400).json({ error: 'Missing credentials' })
+    }
     const validUser = username === AUTH_USER
     const validPass = await bcrypt.compare(password, AUTH_HASH)
     if (!validUser || !validPass)
@@ -366,7 +412,8 @@ export async function createApp() {
   })
 
   app.get('/api/images/:filename', anyAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).json({ error: 'Not found' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     const fileType = getFileType(filename)
@@ -386,7 +433,8 @@ export async function createApp() {
   })
 
   app.patch('/api/images/:filename', jwtAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).json({ error: 'Not found' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim().slice(0, 200) : ''
@@ -402,7 +450,8 @@ export async function createApp() {
       return res.status(400).json({ error: 'filenames array required' })
     const deleted = [], errors = []
     for (const raw of filenames) {
-      const name = path.basename(raw)
+      const name = safeName(raw)
+      if (!name) { errors.push(typeof raw === 'string' ? raw : String(raw)); continue }
       const exists = await Promise.resolve(storage.exists(name))
       if (exists) {
         await Promise.resolve(storage.delete(name))
@@ -416,7 +465,8 @@ export async function createApp() {
   })
 
   app.delete('/api/images/:filename', jwtAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).json({ error: 'Not found' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     await Promise.resolve(storage.delete(filename))
@@ -470,7 +520,8 @@ export async function createApp() {
 
   // ── Static uploads (auth required) ──────────────────────────────────────────
   app.get('/uploads/:filename', anyAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).end()
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).end()
     if (req.authViaApiKey && getFileType(filename) !== 'image') return res.status(404).end()
@@ -510,11 +561,8 @@ export async function createApp() {
     const fileType = getFileType(req.file.originalname)
     let width = null, height = null, cameraModel = null, takenAt = null
     if (fileType === 'image') {
-      try {
-        const dim = imageSize(await fs.readFile(req.file.path))
-        width = dim.width
-        height = dim.height
-      } catch { /* format non supporté par image-size — pas bloquant */ }
+      const dim = await dimensionsDepuis((n) => lireDebutLocal(req.file.path, n)).catch(() => null)
+      if (dim) ({ width, height } = dim)
       ;({ cameraModel, takenAt } = await readExif(req.file.path))
     }
 
@@ -540,13 +588,14 @@ export async function createApp() {
         takenAt,
       })
     } catch (err) {
-      res.status(500).json({ error: err.message })
+      console.error('[upload] échec de l\'enregistrement :', err)
+      res.status(500).json({ error: 'Erreur lors de l\'enregistrement du fichier' })
     }
   })
 
   // ── Share ────────────────────────────────────────────────────────────────────
   app.post('/api/share', jwtAuth, shareLimiter, async (req, res) => {
-    const filename = path.basename(req.body?.filename ?? '')
+    const filename = safeName(req.body?.filename)
     if (!filename) return res.status(400).json({ error: 'filename required' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
@@ -561,18 +610,26 @@ export async function createApp() {
     pruneExpired()
     const entry = shareTokens.get(req.params.token)
     if (!entry) return res.status(410).json({ error: 'Lien expiré ou invalide' })
-    const filename = path.basename(entry.filename)
+    const filename = safeName(entry.filename)
+    if (!filename) return res.status(404).end()
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).end()
     await Promise.resolve(storage.pipe(filename, res))
   })
 
   // ── Error handler ────────────────────────────────────────────────────────────
+  // Jamais le message d'une erreur interne au client (chemins, détails SFTP…) : on le journalise, on répond en général.
   app.use((err, _req, res, _next) => {
-    if (err.message?.startsWith('CORS')) return res.status(403).json({ error: err.message })
+    // Réponse déjà commencée (envoi d'un fichier) : on ne peut plus rien renvoyer de propre, on coupe la connexion.
+    if (res.headersSent) return res.destroy()
+    if (err.message?.startsWith('CORS')) return res.status(403).json({ error: 'Origine non autorisée' })
     if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'File too large (max 200 MB)' })
     if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Requête trop volumineuse' })
-    res.status(400).json({ error: err.message })
+    // Requête mal formée (JSON invalide, champ de formulaire inattendu…) : une erreur du client, pas du serveur.
+    if (err.status >= 400 && err.status < 500) return res.status(err.status).json({ error: 'Requête invalide' })
+    if (err.name === 'MulterError') return res.status(400).json({ error: 'Requête invalide' })
+    console.error('[erreur]', err)
+    res.status(500).json({ error: 'Erreur interne' })
   })
 
   // Les images envoyées avant l'ajout des métadonnées n'ont pas de dimensions : on les lit une fois au démarrage
@@ -582,8 +639,9 @@ export async function createApp() {
     for (const f of await listFiles()) {
       if (f.fileType !== 'image' || (f.width && f.height)) continue
       try {
-        const dim = imageSize(await Promise.resolve(storage.readFile(f.filename)))
-        if (!dim.width || !dim.height) continue
+        // Début du fichier seulement : une image de 180 Mo lue en entier au démarrage tuait le conteneur en boucle.
+        const dim = await dimensionsDepuis((n) => Promise.resolve(storage.readHead(f.filename, n)))
+        if (!dim) continue
         fileMeta.set(f.filename, { ...(fileMeta.get(f.filename) ?? {}), width: dim.width, height: dim.height })
         change = true
       } catch { /* format non supporté ou fichier illisible — on réessaiera au prochain démarrage */ }
