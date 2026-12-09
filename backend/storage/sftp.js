@@ -81,6 +81,8 @@ export class SFTPStorage {
   }
 
   async exists(filename) {
+    // Défense en profondeur : jamais un nom avec dossier ou point initial (fichiers internes), même si l'appelant l'oublie.
+    if (filename !== path.basename(filename) || filename.startsWith('.')) return false
     const info = await this._withClient(c => c.exists(`${this.remotePath}/${filename}`))
     return info !== false
   }
@@ -102,6 +104,17 @@ export class SFTPStorage {
     stream.pipe(res)
   }
 
+  /** Les n premiers octets du fichier (ou tout le fichier s'il est plus court), sans le télécharger en entier. */
+  async readHead(filename, n) {
+    return this._withClient(c => new Promise((resolve, reject) => {
+      const chunks = []
+      const stream = c.createReadStream(`${this.remotePath}/${filename}`, { start: 0, end: n - 1 })
+      stream.on('data', chunk => chunks.push(chunk))
+      stream.on('end', () => resolve(Buffer.concat(chunks)))
+      stream.on('error', reject)
+    }))
+  }
+
   async readFile(filename) {
     return this._withClient(c => c.get(`${this.remotePath}/${filename}`))
   }
@@ -115,6 +128,19 @@ export class SFTPStorage {
   }
 
   async writeTextFile(name, content) {
-    await this._withClient(c => c.put(Buffer.from(content, 'utf8'), `${this.remotePath}/${name}`))
+    // Écriture atomique : fichier temporaire puis renommage, jamais un fichier à moitié écrit.
+    const final = `${this.remotePath}/${name}`
+    const tmp = `${final}.tmp`
+    await this._withClient(async c => {
+      await c.put(Buffer.from(content, 'utf8'), tmp)
+      // Le renommage SFTP classique refuse d'écraser un fichier existant (OpenSSH) : posix-rename remplace d'un coup.
+      // Un serveur qui ne l'a pas : on supprime puis on renomme (très brève absence du fichier, qui se relit à vide).
+      try {
+        await c.posixRename(tmp, final)
+      } catch {
+        await c.delete(final).catch(() => {})
+        await c.rename(tmp, final)
+      }
+    })
   }
 }

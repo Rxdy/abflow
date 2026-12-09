@@ -16,6 +16,33 @@ afterEach(() => {
 })
 
 describe('useAuth', () => {
+  it('logoutAll : si le serveur ne confirme pas (204), on reste connecté et l’erreur remonte', async () => {
+    const { result: auth } = setupWithRouter(useAuth)
+    const jeton = `a.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.c`
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ token: jeton }) })
+    await auth.login('admin', 'secret')
+
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue({ ok: false, status: 500 })
+    await expect(auth.logoutAll()).rejects.toThrow()
+    expect(auth.token.value).toBe(jeton)
+    expect(localStorage.getItem('auth_token')).toBe(jeton)
+    expect(fetchMock.mock.calls.some((c) => c[0] === '/api/auth/logout')).toBe(false)
+  })
+
+  it('logoutAll : une fois confirmé par le serveur, on est déconnecté ici aussi', async () => {
+    const { result: auth } = setupWithRouter(useAuth)
+    const jeton = `a.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.c`
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ token: jeton }) })
+    await auth.login('admin', 'secret')
+
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue({ ok: true, status: 204 })
+    await auth.logoutAll()
+    expect(fetchMock.mock.calls.some((c) => c[0] === '/api/auth/logout-all')).toBe(true)
+    expect(auth.token.value).toBeNull()
+  })
+
   it('login stores the token, persists it and redirects to /files', async () => {
     const { result: auth, router } = setupWithRouter(useAuth)
     auth.logout()

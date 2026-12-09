@@ -11,6 +11,7 @@ import { randomUUID, randomBytes, createHash, createHmac } from 'crypto'
 import { imageSize } from 'image-size'
 import exifr from 'exifr'
 import { createStorage } from './storage/index.js'
+import { Revocations } from './revocations.js'
 
 // ── File type helpers ────────────────────────────────────────────────────────
 const FILE_TYPES = {
@@ -38,6 +39,39 @@ function hashFile(filePath) {
   })
 }
 
+// Nom de fichier reçu du client : un simple nom, sans dossier et sans point initial. Les fichiers internes
+// (.api-keys.json, .file-meta.json, .display-names.json…) vivent dans le même dossier que les photos : ils ne
+// doivent jamais pouvoir être lus, supprimés ni partagés par un nom venu de l'extérieur.
+export function safeName(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 255) return null
+  if (raw !== path.basename(raw) || raw.includes('\\') || raw.includes('\0') || raw.startsWith('.')) return null
+  return raw
+}
+
+// Dimensions d'une image à partir du début du fichier seulement : lire une image entière en mémoire (jusqu'à 200 Mo)
+// dépasse la limite du conteneur. On essaie 512 Ko, puis 4 Mo pour les fichiers à gros bloc EXIF.
+const ENTETE_OCTETS = [512 * 1024, 4 * 1024 * 1024]
+async function dimensionsDepuis(lireDebut) {
+  for (const n of ENTETE_OCTETS) {
+    const buf = await lireDebut(n)
+    try {
+      const dim = imageSize(buf)
+      if (dim.width && dim.height) return { width: dim.width, height: dim.height }
+    } catch { /* en-tête incomplet ou format non supporté */ }
+    if (buf.length < n) break // le fichier entier a été lu : inutile de réessayer
+  }
+  return null
+}
+
+async function lireDebutLocal(filePath, n) {
+  const fh = await fs.open(filePath, 'r')
+  try {
+    const buf = Buffer.alloc(n)
+    const { bytesRead } = await fh.read(buf, 0, n, 0)
+    return buf.subarray(0, bytesRead)
+  } finally { await fh.close() }
+}
+
 // Modèle d'appareil + date de prise de vue réelle, jamais la position GPS —
 // `pick` ne fait lire à exifr que les blocs nécessaires aux tags demandés,
 // donc le bloc GPS n'est même jamais parsé (pas juste filtré après coup).
@@ -58,6 +92,7 @@ async function readExif(filePath) {
 }
 
 const SHARE_DEFAULT_TTL = 24 * 60 * 60 * 1000 // 24h
+const SHARE_MAX_TTL = 7 * 24 * 60 * 60 * 1000 // 7 jours
 const BLOCKED_MIME = /^(application\/(x-msdownload|x-sh|x-bat|x-msdos-program|x-executable|java-archive)|text\/x-shellscript)$/i
 const BLOCKED_EXT  = /\.(exe|sh|bat|cmd|com|msi|dll|vbs|ps1|php|php3|php5|phtml|jsp|jspx|asp|aspx|cgi|pl|py|rb|jar|war|ear|class)$/i
 
@@ -179,7 +214,7 @@ export async function createApp() {
     })
   }
 
-  // ── Share tokens (in-memory, survivent au redémarrage) ──────────────────────
+  // ── Share tokens (en mémoire : un redémarrage du serveur les efface, les liens cessent alors de marcher) ──
   const shareTokens = new Map() // token → { filename, expiresAt }
 
   function pruneExpired() {
@@ -194,8 +229,39 @@ export async function createApp() {
   // s'arrêter proprement (utile notamment dans les tests).
   setInterval(pruneExpired, 60 * 60 * 1000).unref()
 
+  // ── Fichiers servis ─────────────────────────────────────────────────────────
+  // Seuls les contenus passifs (images, vidéos, sons, PDF) s'affichent dans la page. Tout le reste (SVG, HTML, texte,
+  // documents, archives…) est servi en téléchargement et isolé (CSP sandbox) : un fichier envoyé ne doit jamais pouvoir
+  // exécuter de script sous le domaine d'abflow (hameçonnage, vol de session), y compris via un lien de partage public.
+  function estPassif(filename) {
+    const type = getFileType(filename)
+    if (type === 'image') return !/\.svg$/i.test(filename)
+    return type === 'video' || type === 'audio' || /\.pdf$/i.test(filename)
+  }
+
+  async function servir(res, filename) {
+    // Type explicite : le stockage SFTP, lui, n'en envoie aucun.
+    res.type(path.extname(filename))
+    if (!estPassif(filename)) {
+      const nom = String(fileMeta.get(filename)?.originalName ?? filename).replace(/[^\w.\- ]+/g, '_').slice(0, 150) || 'fichier'
+      res.setHeader('Content-Disposition', `attachment; filename="${nom}"`)
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'")
+    }
+    await Promise.resolve(storage.pipe(filename, res))
+  }
+
   // ── App ─────────────────────────────────────────────────────────────────────
   const app = express()
+  // Express 4 ne rattrape pas les promesses rejetées des routes async : une erreur imprévue arrêtait tout le
+  // processus. On enveloppe chaque gestionnaire pour que l'erreur aille au gestionnaire d'erreurs final.
+  const envelopper = (fn) => (fn.length === 4 ? fn : (req, res, next) => {
+    try { Promise.resolve(fn(req, res, next)).catch(next) } catch (err) { next(err) }
+  })
+  for (const methode of ['get', 'post', 'patch', 'delete', 'put']) {
+    const original = app[methode].bind(app)
+    // app.get('réglage') avec un seul argument lit un réglage d'Express : on n'y touche pas.
+    app[methode] = (...args) => (args.length < 2 ? original(...args) : original(args[0], ...args.slice(1).map(envelopper)))
+  }
   // Un seul hop de proxy en prod (Traefik) — nécessaire pour que
   // express-rate-limit et req.ip lisent le bon client derrière X-Forwarded-For.
   app.set('trust proxy', 1)
@@ -248,14 +314,17 @@ export async function createApp() {
 
   // ── Session persistante (cookie) ────────────────────────────────────────────
   // Le jeton d'accès dure 24 h. Pour que les utilisateurs n'aient pas à retaper leur mot de passe, la connexion
-  // dépose aussi un cookie de session, très long (un an par défaut, renouvelé à chaque usage : tant qu'on se
-  // sert d'abflow il ne s'arrête jamais). Il est httpOnly (illisible par le JavaScript de la page), SameSite=Strict
-  // et n'est envoyé qu'aux routes /api/auth : il ne sert qu'à renouveler le jeton d'accès, jamais à accéder aux
-  // fichiers. Changer AUTH_PASSWORD ou JWT_SECRET déconnecte tout le monde ; « Déconnexion » l'efface.
+  // dépose aussi un cookie de session, renouvelé à chaque usage (90 jours sans usage par défaut) mais jamais au-delà
+  // d'un an depuis la connexion : un cookie volé ne donne pas un accès éternel. Il est httpOnly (illisible par le
+  // JavaScript de la page), SameSite=Strict et n'est envoyé qu'aux routes /api/auth : il ne sert qu'à renouveler le
+  // jeton d'accès, jamais à accéder aux fichiers. Changer AUTH_PASSWORD ou JWT_SECRET déconnecte tout le monde ;
+  // « Déconnexion » révoque cette session, « Déconnecter tous les appareils » toutes (voir revocations.js).
   const SESSION_COOKIE = 'abflow_session'
   const SESSION_PATH = '/api/auth'
   // Les navigateurs plafonnent un cookie à 400 jours.
-  const SESSION_DAYS = Math.min(Math.max(parseInt(process.env.SESSION_DAYS, 10) || 365, 1), 400)
+  const SESSION_DAYS = Math.min(Math.max(parseInt(process.env.SESSION_DAYS, 10) || 90, 1), 400)
+  const SESSION_MAX_DAYS = Math.min(Math.max(parseInt(process.env.SESSION_MAX_DAYS, 10) || 365, SESSION_DAYS), 400)
+  const revocations = new Revocations(process.env.DATA_DIR ?? '/data')
   const SESSION_VERSION = createHmac('sha256', JWT_SECRET).update(AUTH_PASS).digest('hex').slice(0, 16)
 
   function readCookie(req, name) {
@@ -274,12 +343,34 @@ export async function createApp() {
     return { httpOnly: true, sameSite: 'strict', secure, path: SESSION_PATH }
   }
 
-  function setSessionCookie(req, res, username) {
-    const value = jwt.sign({ username, typ: 'session', pv: SESSION_VERSION }, JWT_SECRET, {
-      expiresIn: `${SESSION_DAYS}d`, algorithm: 'HS256',
+  // `sid` identifie la session (pour la révoquer), `born` est l'heure de la connexion d'origine (secondes) : le cookie
+  // est renouvelé à chaque usage mais s'arrête au plus tard SESSION_MAX_DAYS après elle.
+  function setSessionCookie(req, res, username, { sid, born }) {
+    const restant = born + SESSION_MAX_DAYS * 86400 - Math.floor(Date.now() / 1000)
+    const secondes = Math.max(Math.min(SESSION_DAYS * 86400, restant), 1)
+    const value = jwt.sign({ username, typ: 'session', pv: SESSION_VERSION, jti: sid, born, iatMs: Date.now() }, JWT_SECRET, {
+      expiresIn: secondes, algorithm: 'HS256',
     })
-    res.cookie(SESSION_COOKIE, value, { ...cookieOptions(req), maxAge: SESSION_DAYS * 24 * 60 * 60 * 1000 })
+    res.cookie(SESSION_COOKIE, value, { ...cookieOptions(req), maxAge: secondes * 1000 })
   }
+
+  function signAccessToken(username, sid) {
+    return jwt.sign({ username, typ: 'access', sid, iatMs: Date.now() }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
+  }
+
+  // ── Cookie de média ─────────────────────────────────────────────────────────
+  // <img>, <video> et <iframe> ne peuvent pas envoyer d'en-tête Authorization. Plutôt que de mettre le jeton d'accès
+  // (24 h, tous les droits) dans l'adresse de chaque média, on dépose un cookie httpOnly, SameSite=Strict, limité au
+  // chemin /uploads, qui ne donne que la lecture des fichiers : un lien copié ne contient plus rien de secret, et
+  // l'adresse reste stable (donc le cache du navigateur sert).
+  const MEDIA_COOKIE = 'abflow_media'
+  const MEDIA_PATH = '/uploads'
+  const MEDIA_HEURES = 2
+  const mediaCookieOptions = (req) => ({ ...cookieOptions(req), path: MEDIA_PATH })
+
+  // Identifiant d'une session. Un cookie d'avant ce correctif n'en porte pas : on le dérive du cookie lui-même, donc
+  // stable d'un renouvellement à l'autre (et d'un onglet à l'autre) et révocable comme les autres.
+  const sessionIdOf = (session, cookieBrut) => session.jti ?? createHash('sha256').update(cookieBrut).digest('hex').slice(0, 32)
 
   // ── Auth middlewares ─────────────────────────────────────────────────────────
   function jwtAuth(req, res, next) {
@@ -291,7 +382,9 @@ export async function createApp() {
     // Le jeton de session (cookie, très longue durée) ne sert qu'à en obtenir un nouveau : jamais accepté ici.
     try {
       const user = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] })
-      if (user.typ === 'session') throw new Error('session token')
+      // Liste blanche : un jeton d'accès, ou un ancien jeton sans type. Jamais un cookie de session ni un jeton de média.
+      if (user.typ !== undefined && user.typ !== 'access') throw new Error('type de jeton refusé')
+      if (revocations.isRevoked(user)) throw new Error('session révoquée')
       req.user = user
       next()
     }
@@ -301,55 +394,116 @@ export async function createApp() {
   function apiKeyAuth(req, res, next) {
     const key = req.headers['x-api-key']
     if (!key) return res.status(401).json({ error: 'Missing X-API-Key header' })
-    const entry = findApiKeyByHash(hashApiKey(key))
+    const entry = findApiKeyByHash(hashApiKey(String(key)))
     if (!entry) return res.status(401).json({ error: 'Invalid API key' })
+    // Une clé peut avoir une date d'expiration ; sans date, elle dure jusqu'à sa suppression.
+    if (entry.expiresAt && entry.expiresAt <= Date.now()) return res.status(401).json({ error: 'API key expired' })
     // Une clé API n'a jamais accès qu'aux images (voir /api/images, /api/images/:filename,
     // /uploads/:filename) — c'est le contrat pour les intégrations externes comme AbView.
     req.authViaApiKey = true
     next()
   }
 
+  // Authentification par en-tête uniquement : jeton « Authorization: Bearer … » ou clé « X-API-Key ».
   function anyAuth(req, res, next) {
     const h = req.headers.authorization
     if (h?.startsWith('Bearer ')) return jwtAuth(req, res, next)
-    // Allow the JWT via query param for <img>/<video>/<audio> src (can't set headers)
-    if (req.query.token) { req.headers.authorization = `Bearer ${req.query.token}`; return jwtAuth(req, res, next) }
-    // Allow API key via query param for <img src="...?key=xxx"> (screensaver, etc.)
-    if (req.query.key && !req.headers['x-api-key']) req.headers['x-api-key'] = req.query.key
     return apiKeyAuth(req, res, next)
+  }
+
+  // Les fichiers (/uploads/:filename) sont les seules requêtes qui viennent de balises <img>/<video>/<iframe>, lesquelles
+  // ne peuvent pas envoyer d'en-tête : ils acceptent donc en plus la clé d'API dans l'adresse (?key=, lecture seule des
+  // images) et, pendant la transition vers le cookie de média, l'ancien jeton dans l'adresse (?token=). Aucune autre
+  // route n'accepte rien dans l'adresse.
+  const URL_TOKEN_JUSQUA = process.env.ACCEPT_URL_TOKEN === 'false' ? 0 : Date.now() + 24 * 60 * 60 * 1000
+  function uploadAuth(req, res, next) {
+    if (req.headers.authorization?.startsWith('Bearer ') || req.headers['x-api-key']) return anyAuth(req, res, next)
+    // Cookie de média : la voie normale pour les pages d'abflow.
+    const cookie = readCookie(req, MEDIA_COOKIE)
+    if (cookie) {
+      try {
+        const media = jwt.verify(cookie, JWT_SECRET, { algorithms: ['HS256'] })
+        if (media.typ === 'media' && !revocations.isRevoked(media)) return next()
+      } catch { /* cookie expiré ou invalide : on essaie les autres moyens, sinon 401 */ }
+    }
+    if (typeof req.query.token === 'string' && req.query.token && Date.now() < URL_TOKEN_JUSQUA) {
+      req.headers.authorization = `Bearer ${req.query.token}`
+      return jwtAuth(req, res, next)
+    }
+    if (typeof req.query.key === 'string' && req.query.key) {
+      req.headers['x-api-key'] = req.query.key
+      return apiKeyAuth(req, res, next)
+    }
+    return anyAuth(req, res, next)
   }
 
   // ── Auth ─────────────────────────────────────────────────────────────────────
   app.post('/api/auth/login', loginLimiter, async (req, res) => {
     const { username, password } = req.body ?? {}
-    if (!username || !password) return res.status(400).json({ error: 'Missing credentials' })
+    // Des valeurs qui ne sont pas du texte (nombre, objet…) faisaient échouer bcrypt et arrêtaient le serveur.
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password || password.length > 1000) {
+      return res.status(400).json({ error: 'Missing credentials' })
+    }
     const validUser = username === AUTH_USER
     const validPass = await bcrypt.compare(password, AUTH_HASH)
     if (!validUser || !validPass)
       return res.status(401).json({ error: 'Invalid credentials' })
-    const token = jwt.sign({ username }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
-    setSessionCookie(req, res, username)
-    res.json({ token })
+    const sid = randomUUID()
+    setSessionCookie(req, res, username, { sid, born: Math.floor(Date.now() / 1000) })
+    res.json({ token: signAccessToken(username, sid) })
   })
 
   // Renouvelle le jeton d'accès à partir du cookie de session (et prolonge le cookie). Sans cookie valide : 401.
   app.post('/api/auth/refresh', refreshLimiter, (req, res) => {
     try {
-      const session = jwt.verify(readCookie(req, SESSION_COOKIE) ?? '', JWT_SECRET, { algorithms: ['HS256'] })
+      const cookieBrut = readCookie(req, SESSION_COOKIE) ?? ''
+      const session = jwt.verify(cookieBrut, JWT_SECRET, { algorithms: ['HS256'] })
       if (session.typ !== 'session' || session.pv !== SESSION_VERSION || session.username !== AUTH_USER) {
         throw new Error('session invalide')
       }
-      setSessionCookie(req, res, session.username)
-      res.json({ token: jwt.sign({ username: session.username }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' }) })
+      const sid = sessionIdOf(session, cookieBrut)
+      if (revocations.isRevoked({ iat: session.iat, iatMs: session.iatMs, sid })) throw new Error('session révoquée')
+      // Un cookie d'avant ce correctif n'a ni identifiant ni date d'origine : on lui en donne (sa date d'émission).
+      const born = Number.isInteger(session.born) ? session.born : session.iat
+      if (Date.now() / 1000 - born > SESSION_MAX_DAYS * 86400) throw new Error('session trop ancienne')
+      setSessionCookie(req, res, session.username, { sid, born })
+      res.json({ token: signAccessToken(session.username, sid) })
     } catch {
       res.clearCookie(SESSION_COOKIE, cookieOptions(req))
       res.status(401).json({ error: 'No valid session' })
     }
   })
 
-  // Déconnexion : efface le cookie de session.
+  // Dépose le cookie de média (voir plus haut) pour l'utilisateur connecté ; le frontend le renouvelle avant l'échéance.
+  app.post('/api/auth/media-cookie', jwtAuth, (req, res) => {
+    const value = jwt.sign({ username: req.user.username, typ: 'media', sid: req.user.sid, iatMs: Date.now() }, JWT_SECRET, {
+      expiresIn: `${MEDIA_HEURES}h`, algorithm: 'HS256',
+    })
+    res.cookie(MEDIA_COOKIE, value, { ...mediaCookieOptions(req), maxAge: MEDIA_HEURES * 3600 * 1000 })
+    res.status(204).end()
+  })
+
+  // Déconnexion : révoque cette session (son cookie et ses jetons ne marchent plus, même s'ils ont été copiés) et
+  // efface le cookie.
   app.post('/api/auth/logout', (req, res) => {
+    try {
+      const cookieBrut = readCookie(req, SESSION_COOKIE) ?? ''
+      const session = jwt.verify(cookieBrut, JWT_SECRET, { algorithms: ['HS256'] })
+      if (session.typ === 'session') revocations.revoke(sessionIdOf(session, cookieBrut), session.exp)
+    } catch { /* pas de cookie valide : rien à révoquer */ }
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
+    res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))
+    // Vide le cache du navigateur pour ce site : les photos vues ne restent pas lisibles sur un appareil partagé.
+    res.setHeader('Clear-Site-Data', '"cache"')
+    res.status(204).end()
+  })
+
+  // Déconnecte tous les appareils, celui-ci compris : cookies et jetons émis jusqu'ici ne marchent plus.
+  app.post('/api/auth/logout-all', jwtAuth, (req, res) => {
+    revocations.revokeAll()
+    res.clearCookie(SESSION_COOKIE, cookieOptions(req))
+    res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))
+    res.setHeader('Clear-Site-Data', '"cache"')
     res.status(204).end()
   })
 
@@ -366,7 +520,8 @@ export async function createApp() {
   })
 
   app.get('/api/images/:filename', anyAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).json({ error: 'Not found' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     const fileType = getFileType(filename)
@@ -386,7 +541,8 @@ export async function createApp() {
   })
 
   app.patch('/api/images/:filename', jwtAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).json({ error: 'Not found' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim().slice(0, 200) : ''
@@ -402,7 +558,8 @@ export async function createApp() {
       return res.status(400).json({ error: 'filenames array required' })
     const deleted = [], errors = []
     for (const raw of filenames) {
-      const name = path.basename(raw)
+      const name = safeName(raw)
+      if (!name) { errors.push(typeof raw === 'string' ? raw : String(raw)); continue }
       const exists = await Promise.resolve(storage.exists(name))
       if (exists) {
         await Promise.resolve(storage.delete(name))
@@ -416,7 +573,8 @@ export async function createApp() {
   })
 
   app.delete('/api/images/:filename', jwtAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).json({ error: 'Not found' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     await Promise.resolve(storage.delete(filename))
@@ -430,7 +588,7 @@ export async function createApp() {
   // ── Clés API (gestion réservée à l'utilisateur connecté — jamais via clé API) ──
   app.get('/api/keys', jwtAuth, (_req, res) => {
     const keys = [...apiKeys.values()]
-      .map(({ id, name, createdAt }) => ({ id, name, createdAt }))
+      .map(({ id, name, createdAt, expiresAt }) => ({ id, name, createdAt, expiresAt: expiresAt ?? null }))
       .sort((a, b) => b.createdAt - a.createdAt)
     res.json({ keys })
   })
@@ -438,13 +596,19 @@ export async function createApp() {
   app.post('/api/keys', jwtAuth, async (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : ''
     if (!name) return res.status(400).json({ error: 'name required' })
+    // Expiration facultative, en jours (1 à 3650) ; sans elle la clé dure jusqu'à sa suppression.
+    const jours = req.body?.expiresInDays
+    if (jours !== undefined && jours !== null && (!Number.isInteger(jours) || jours < 1 || jours > 3650)) {
+      return res.status(400).json({ error: 'expiresInDays : entier de 1 à 3650 attendu' })
+    }
     const id = randomUUID()
     const key = `abf_${randomBytes(32).toString('hex')}`
     const createdAt = Date.now()
-    apiKeys.set(id, { id, name, keyHash: hashApiKey(key), createdAt })
+    const expiresAt = jours ? createdAt + jours * 24 * 60 * 60 * 1000 : null
+    apiKeys.set(id, { id, name, keyHash: hashApiKey(key), createdAt, ...(expiresAt ? { expiresAt } : {}) })
     await saveApiKeys()
     // La clé en clair n'est retournée qu'ici, une seule fois.
-    res.status(201).json({ id, name, key, createdAt })
+    res.status(201).json({ id, name, key, createdAt, expiresAt })
   })
 
   app.delete('/api/keys/:id', jwtAuth, async (req, res) => {
@@ -469,12 +633,13 @@ export async function createApp() {
   app.get('/api/health', (_req, res) => res.json({ status: 'ok', ts: Date.now() }))
 
   // ── Static uploads (auth required) ──────────────────────────────────────────
-  app.get('/uploads/:filename', anyAuth, async (req, res) => {
-    const filename = path.basename(req.params.filename)
+  app.get('/uploads/:filename', uploadAuth, async (req, res) => {
+    const filename = safeName(req.params.filename)
+    if (!filename) return res.status(404).end()
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).end()
     if (req.authViaApiKey && getFileType(filename) !== 'image') return res.status(404).end()
-    await Promise.resolve(storage.pipe(filename, res))
+    await servir(res, filename)
   })
 
   // ── Upload ───────────────────────────────────────────────────────────────────
@@ -510,11 +675,8 @@ export async function createApp() {
     const fileType = getFileType(req.file.originalname)
     let width = null, height = null, cameraModel = null, takenAt = null
     if (fileType === 'image') {
-      try {
-        const dim = imageSize(await fs.readFile(req.file.path))
-        width = dim.width
-        height = dim.height
-      } catch { /* format non supporté par image-size — pas bloquant */ }
+      const dim = await dimensionsDepuis((n) => lireDebutLocal(req.file.path, n)).catch(() => null)
+      if (dim) ({ width, height } = dim)
       ;({ cameraModel, takenAt } = await readExif(req.file.path))
     }
 
@@ -540,39 +702,66 @@ export async function createApp() {
         takenAt,
       })
     } catch (err) {
-      res.status(500).json({ error: err.message })
+      console.error('[upload] échec de l\'enregistrement :', err)
+      res.status(500).json({ error: 'Erreur lors de l\'enregistrement du fichier' })
     }
   })
 
   // ── Share ────────────────────────────────────────────────────────────────────
   app.post('/api/share', jwtAuth, shareLimiter, async (req, res) => {
-    const filename = path.basename(req.body?.filename ?? '')
+    const filename = safeName(req.body?.filename)
     if (!filename) return res.status(400).json({ error: 'filename required' })
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).json({ error: 'Not found' })
     pruneExpired()
-    const ttl = Math.min(parseInt(req.body?.ttlMs ?? SHARE_DEFAULT_TTL, 10), 7 * 24 * 60 * 60 * 1000)
+    // Une durée qui n'est pas un nombre positif donnait NaN : le lien n'expirait jamais.
+    const demande = req.body?.ttlMs
+    if (demande !== undefined && (typeof demande !== 'number' || !Number.isFinite(demande) || demande <= 0)) {
+      return res.status(400).json({ error: 'ttlMs : nombre positif attendu' })
+    }
+    const ttl = Math.min(demande ?? SHARE_DEFAULT_TTL, SHARE_MAX_TTL)
     const token = randomUUID()
-    shareTokens.set(token, { filename, expiresAt: Date.now() + ttl })
-    res.json({ token, expiresAt: Date.now() + ttl, url: `/share/${token}` })
+    const expiresAt = Date.now() + ttl
+    shareTokens.set(token, { filename, expiresAt })
+    res.json({ token, expiresAt, url: `/share/${token}` })
+  })
+
+  // Liens de partage actifs, et révocation d'un lien.
+  app.get('/api/share', jwtAuth, (_req, res) => {
+    pruneExpired()
+    const links = [...shareTokens].map(([token, e]) => ({ token, filename: e.filename, expiresAt: e.expiresAt, url: `/share/${token}` }))
+    res.json({ links })
+  })
+
+  app.delete('/api/share/:token', jwtAuth, (req, res) => {
+    if (!shareTokens.delete(req.params.token)) return res.status(404).json({ error: 'Not found' })
+    res.status(204).end()
   })
 
   app.get('/share/:token', async (req, res) => {
     pruneExpired()
     const entry = shareTokens.get(req.params.token)
     if (!entry) return res.status(410).json({ error: 'Lien expiré ou invalide' })
-    const filename = path.basename(entry.filename)
+    const filename = safeName(entry.filename)
+    if (!filename) return res.status(404).end()
     const exists = await Promise.resolve(storage.exists(filename))
     if (!exists) return res.status(404).end()
-    await Promise.resolve(storage.pipe(filename, res))
+    await servir(res, filename)
   })
 
   // ── Error handler ────────────────────────────────────────────────────────────
+  // Jamais le message d'une erreur interne au client (chemins, détails SFTP…) : on le journalise, on répond en général.
   app.use((err, _req, res, _next) => {
-    if (err.message?.startsWith('CORS')) return res.status(403).json({ error: err.message })
+    // Réponse déjà commencée (envoi d'un fichier) : on ne peut plus rien renvoyer de propre, on coupe la connexion.
+    if (res.headersSent) return res.destroy()
+    if (err.message?.startsWith('CORS')) return res.status(403).json({ error: 'Origine non autorisée' })
     if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'File too large (max 200 MB)' })
     if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Requête trop volumineuse' })
-    res.status(400).json({ error: err.message })
+    // Requête mal formée (JSON invalide, champ de formulaire inattendu…) : une erreur du client, pas du serveur.
+    if (err.status >= 400 && err.status < 500) return res.status(err.status).json({ error: 'Requête invalide' })
+    if (err.name === 'MulterError') return res.status(400).json({ error: 'Requête invalide' })
+    console.error('[erreur]', err)
+    res.status(500).json({ error: 'Erreur interne' })
   })
 
   // Les images envoyées avant l'ajout des métadonnées n'ont pas de dimensions : on les lit une fois au démarrage
@@ -582,8 +771,9 @@ export async function createApp() {
     for (const f of await listFiles()) {
       if (f.fileType !== 'image' || (f.width && f.height)) continue
       try {
-        const dim = imageSize(await Promise.resolve(storage.readFile(f.filename)))
-        if (!dim.width || !dim.height) continue
+        // Début du fichier seulement : une image de 180 Mo lue en entier au démarrage tuait le conteneur en boucle.
+        const dim = await dimensionsDepuis((n) => Promise.resolve(storage.readHead(f.filename, n)))
+        if (!dim) continue
         fileMeta.set(f.filename, { ...(fileMeta.get(f.filename) ?? {}), width: dim.width, height: dim.height })
         change = true
       } catch { /* format non supporté ou fichier illisible — on réessaiera au prochain démarrage */ }
