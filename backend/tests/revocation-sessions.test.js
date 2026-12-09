@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import request from 'supertest'
 import jwt from 'jsonwebtoken'
 import { makeTestApp } from './helpers/testApp.js'
+import fs from 'node:fs'
+import path from 'node:path'
 import { createApp } from '../app.js'
 
 const SECRET = 'test_jwt_secret_at_least_32_characters_long'
@@ -90,8 +92,45 @@ describe('révocation des sessions', () => {
     assert.equal((await request(redemarre).post('/api/auth/refresh').set('Cookie', valeur(cookieDe(res)))).status, 401)
   })
 
-  test('un ancien cookie sans identifiant est accepté puis converti, au lieu de déconnecter tout le monde', async () => {
+  test('si l’état est perdu, « déconnecter tous les appareils » coupe quand même les jetons déjà émis', async () => {
+    const autre = await makeTestApp()
+    try {
+      const vole = await seConnecter(autre.app) // jeton et cookie « volés »
+      await new Promise((r) => setTimeout(r, 5))
+      fs.rmSync(path.join(autre.dataDir, 'sessions.json'), { force: true }) // état perdu (conteneur recréé sans volume)
+      process.env.DATA_DIR = autre.dataDir
+      const redemarre = await createApp()
+      const legitime = await seConnecter(redemarre)
+      assert.equal((await request(redemarre).get('/api/stats').set({ Authorization: `Bearer ${vole.body.token}` })).status, 200)
+
+      assert.equal((await request(redemarre).post('/api/auth/logout-all').set({ Authorization: `Bearer ${legitime.body.token}` })).status, 204)
+
+      assert.equal((await request(redemarre).get('/api/stats').set({ Authorization: `Bearer ${vole.body.token}` })).status, 401)
+      assert.equal((await request(redemarre).post('/api/auth/refresh').set('Cookie', valeur(cookieDe(vole)))).status, 401)
+    } finally { autre.cleanup() }
+  })
+
+  test('un ancien cookie (sans identifiant) se révoque aussi, quel que soit le nombre de renouvellements', async () => {
     const ancien = jwt.sign({ username: 'admin', typ: 'session', pv: await versionDe(ctx.app) }, SECRET, { expiresIn: '30d', algorithm: 'HS256' })
+    const cookie = `abflow_session=${ancien}`
+    // deux renouvellements (deux onglets) à partir du même ancien cookie
+    assert.equal((await request(ctx.app).post('/api/auth/refresh').set('Cookie', cookie)).status, 200)
+    assert.equal((await request(ctx.app).post('/api/auth/refresh').set('Cookie', cookie)).status, 200)
+    // la déconnexion présente la copie d'origine : elle est révoquée, un voleur qui la rejoue n'obtient plus rien
+    assert.equal((await request(ctx.app).post('/api/auth/logout').set('Cookie', cookie)).status, 204)
+    assert.equal((await request(ctx.app).post('/api/auth/refresh').set('Cookie', cookie)).status, 401)
+  })
+
+  test('une session révoquée reste retenue au moins 25 h, même si son cookie expire avant', async () => {
+    const { Revocations } = await import('../revocations.js')
+    const r = new Revocations(ctx.dataDir)
+    r.revoke('court', Date.now() / 1000 + 60) // cookie qui expire dans une minute
+    assert.ok(r.revoked.get('court') > Date.now() / 1000 + 24 * 3600)
+  })
+
+  test('un ancien cookie sans identifiant est accepté puis converti, au lieu de déconnecter tout le monde', async () => {
+    // durée différente des autres tests : un cookie identique (même seconde, même contenu) est la même session
+    const ancien = jwt.sign({ username: 'admin', typ: 'session', pv: await versionDe(ctx.app) }, SECRET, { expiresIn: '29d', algorithm: 'HS256' })
     const res = await request(ctx.app).post('/api/auth/refresh').set('Cookie', `abflow_session=${ancien}`)
     assert.equal(res.status, 200)
     const neuf = jwt.decode(valeur(cookieDe(res)).split('=')[1])
@@ -124,8 +163,6 @@ describe('révocation des sessions', () => {
   })
 
   test('l’état des sessions n’est pas dans le dossier des photos', async () => {
-    const { default: fs } = await import('node:fs')
-    const path = await import('node:path')
     await seConnecter(ctx.app).then((r) => request(ctx.app).post('/api/auth/logout').set('Cookie', valeur(cookieDe(r))))
     assert.ok(fs.existsSync(path.join(ctx.dataDir, 'sessions.json')))
     assert.ok(!fs.existsSync(path.join(ctx.uploadsDir, 'sessions.json')))

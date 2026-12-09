@@ -115,7 +115,9 @@ const { getApiKeys, createApiKey, deleteApiKey } = useApi()
 const { logoutAll } = useAuth()
 
 async function doLogoutAll() {
-  if (window.confirm('Déconnecter tous les appareils ? Il faudra se reconnecter partout.')) await logoutAll()
+  if (!window.confirm('Déconnecter tous les appareils ? Il faudra se reconnecter partout.')) return
+  try { await logoutAll() }
+  catch { errorMsg.value = 'La déconnexion de tous les appareils a échoué : réessaie, ou vérifie ta connexion.' }
 }
 
 const keys         = ref<ApiKey[]>([])
