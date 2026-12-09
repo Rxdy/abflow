@@ -5,14 +5,19 @@ import path from 'path'
 /**
  * Révocation des sessions. Les jetons restent signés et sans état (rien à relire à chaque requête, rien qui se perde
  * à un redémarrage) ; on garde seulement ce qui doit cesser de marcher :
- *  - la « génération » : « déconnecter tous les appareils » l'augmente, tout jeton d'une génération plus ancienne est refusé ;
+ *  - la date de coupure : « déconnecter tous les appareils » la met à « maintenant », tout jeton émis avant est refusé ;
  *  - les identifiants de session révoqués un par un (« Déconnexion »), jusqu'à l'expiration de leur cookie.
  * L'état vit dans un dossier à part (DATA_DIR), jamais dans le dossier des photos, et s'écrit de façon atomique.
- * Si le fichier est perdu, les sessions déjà révoquées redeviennent valables mais personne n'est déconnecté.
+ * Si le fichier est perdu, les révocations déjà faites sont oubliées (ces sessions redeviennent valables) mais personne
+ * n'est déconnecté, et un nouveau « déconnecter tous les appareils » coupe de nouveau tout ce qui a été émis avant lui :
+ * c'est pourquoi on compare des dates, et non un compteur qui repartirait de zéro.
  */
+// Un jeton d'accès dure 24 h : une session révoquée est retenue au moins ce temps (plus une marge), même si son cookie
+// expire plus tôt, sinon un jeton d'accès déjà copié redeviendrait valable.
+const RETENUE_MIN_S = 25 * 3600
 export class Revocations {
   constructor(dir) {
-    this.generation = 0
+    this.revokedBefore = 0 // ms ; tout jeton émis à cet instant ou avant est refusé
     this.revoked = new Map() // sid → date d'expiration (secondes)
     this.file = null
     try {
@@ -31,7 +36,7 @@ export class Revocations {
   _load() {
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'))
-      if (Number.isInteger(raw.generation) && raw.generation >= 0) this.generation = raw.generation
+      if (typeof raw.revokedBefore === 'number' && raw.revokedBefore >= 0) this.revokedBefore = raw.revokedBefore
       for (const [sid, exp] of Object.entries(raw.revoked ?? {})) {
         if (typeof exp === 'number') this.revoked.set(sid, exp)
       }
@@ -46,13 +51,15 @@ export class Revocations {
 
   _save() {
     const tmp = `${this.file}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify({ generation: this.generation, revoked: Object.fromEntries(this.revoked) }), { mode: 0o600 })
+    fs.writeFileSync(tmp, JSON.stringify({ revokedBefore: this.revokedBefore, revoked: Object.fromEntries(this.revoked) }), { mode: 0o600 })
     fs.renameSync(tmp, this.file) // jamais un fichier à moitié écrit
   }
 
   /** Vrai si ce jeton (accès, média ou cookie de session) ne doit plus être accepté. */
-  isRevoked({ gen, sid }) {
-    if ((gen ?? 0) < this.generation) return true
+  isRevoked({ iat, iatMs, sid }) {
+    // iatMs : heure d'émission en millisecondes (jetons récents) ; à défaut iat en secondes (anciens jetons).
+    const emis = typeof iatMs === 'number' ? iatMs : typeof iat === 'number' ? iat * 1000 : 0
+    if (this.revokedBefore > 0 && emis <= this.revokedBefore) return true
     return typeof sid === 'string' && this.revoked.has(sid)
   }
 
@@ -60,14 +67,15 @@ export class Revocations {
   revoke(sid, exp) {
     if (typeof sid !== 'string' || !sid) return
     this._prune()
-    this.revoked.set(sid, typeof exp === 'number' ? exp : Date.now() / 1000 + 400 * 86400)
+    const minimum = Date.now() / 1000 + RETENUE_MIN_S
+    this.revoked.set(sid, Math.max(typeof exp === 'number' ? exp : 0, minimum))
     this._save()
   }
 
   /** Déconnecte tous les appareils : tout jeton émis avant est refusé. */
   revokeAll() {
-    this.generation += 1
-    this.revoked.clear() // la génération couvre déjà tout ce qui était émis avant
+    this.revokedBefore = Date.now()
+    this.revoked.clear() // la date de coupure couvre déjà tout ce qui était émis avant
     this._save()
   }
 }

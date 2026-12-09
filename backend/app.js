@@ -348,14 +348,14 @@ export async function createApp() {
   function setSessionCookie(req, res, username, { sid, born }) {
     const restant = born + SESSION_MAX_DAYS * 86400 - Math.floor(Date.now() / 1000)
     const secondes = Math.max(Math.min(SESSION_DAYS * 86400, restant), 1)
-    const value = jwt.sign({ username, typ: 'session', pv: SESSION_VERSION, jti: sid, born, gen: revocations.generation }, JWT_SECRET, {
+    const value = jwt.sign({ username, typ: 'session', pv: SESSION_VERSION, jti: sid, born, iatMs: Date.now() }, JWT_SECRET, {
       expiresIn: secondes, algorithm: 'HS256',
     })
     res.cookie(SESSION_COOKIE, value, { ...cookieOptions(req), maxAge: secondes * 1000 })
   }
 
   function signAccessToken(username, sid) {
-    return jwt.sign({ username, typ: 'access', sid, gen: revocations.generation }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
+    return jwt.sign({ username, typ: 'access', sid, iatMs: Date.now() }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
   }
 
   // ── Cookie de média ─────────────────────────────────────────────────────────
@@ -367,6 +367,10 @@ export async function createApp() {
   const MEDIA_PATH = '/uploads'
   const MEDIA_HEURES = 2
   const mediaCookieOptions = (req) => ({ ...cookieOptions(req), path: MEDIA_PATH })
+
+  // Identifiant d'une session. Un cookie d'avant ce correctif n'en porte pas : on le dérive du cookie lui-même, donc
+  // stable d'un renouvellement à l'autre (et d'un onglet à l'autre) et révocable comme les autres.
+  const sessionIdOf = (session, cookieBrut) => session.jti ?? createHash('sha256').update(cookieBrut).digest('hex').slice(0, 32)
 
   // ── Auth middlewares ─────────────────────────────────────────────────────────
   function jwtAuth(req, res, next) {
@@ -380,7 +384,7 @@ export async function createApp() {
       const user = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] })
       // Liste blanche : un jeton d'accès, ou un ancien jeton sans type. Jamais un cookie de session ni un jeton de média.
       if (user.typ !== undefined && user.typ !== 'access') throw new Error('type de jeton refusé')
-      if (revocations.isRevoked({ gen: user.gen, sid: user.sid })) throw new Error('session révoquée')
+      if (revocations.isRevoked(user)) throw new Error('session révoquée')
       req.user = user
       next()
     }
@@ -419,7 +423,7 @@ export async function createApp() {
     if (cookie) {
       try {
         const media = jwt.verify(cookie, JWT_SECRET, { algorithms: ['HS256'] })
-        if (media.typ === 'media' && !revocations.isRevoked({ gen: media.gen, sid: media.sid })) return next()
+        if (media.typ === 'media' && !revocations.isRevoked(media)) return next()
       } catch { /* cookie expiré ou invalide : on essaie les autres moyens, sinon 401 */ }
     }
     if (typeof req.query.token === 'string' && req.query.token && Date.now() < URL_TOKEN_JUSQUA) {
@@ -452,15 +456,16 @@ export async function createApp() {
   // Renouvelle le jeton d'accès à partir du cookie de session (et prolonge le cookie). Sans cookie valide : 401.
   app.post('/api/auth/refresh', refreshLimiter, (req, res) => {
     try {
-      const session = jwt.verify(readCookie(req, SESSION_COOKIE) ?? '', JWT_SECRET, { algorithms: ['HS256'] })
+      const cookieBrut = readCookie(req, SESSION_COOKIE) ?? ''
+      const session = jwt.verify(cookieBrut, JWT_SECRET, { algorithms: ['HS256'] })
       if (session.typ !== 'session' || session.pv !== SESSION_VERSION || session.username !== AUTH_USER) {
         throw new Error('session invalide')
       }
-      if (revocations.isRevoked({ gen: session.gen, sid: session.jti })) throw new Error('session révoquée')
+      const sid = sessionIdOf(session, cookieBrut)
+      if (revocations.isRevoked({ iat: session.iat, iatMs: session.iatMs, sid })) throw new Error('session révoquée')
       // Un cookie d'avant ce correctif n'a ni identifiant ni date d'origine : on lui en donne (sa date d'émission).
       const born = Number.isInteger(session.born) ? session.born : session.iat
       if (Date.now() / 1000 - born > SESSION_MAX_DAYS * 86400) throw new Error('session trop ancienne')
-      const sid = session.jti ?? randomUUID()
       setSessionCookie(req, res, session.username, { sid, born })
       res.json({ token: signAccessToken(session.username, sid) })
     } catch {
@@ -471,7 +476,7 @@ export async function createApp() {
 
   // Dépose le cookie de média (voir plus haut) pour l'utilisateur connecté ; le frontend le renouvelle avant l'échéance.
   app.post('/api/auth/media-cookie', jwtAuth, (req, res) => {
-    const value = jwt.sign({ username: req.user.username, typ: 'media', sid: req.user.sid, gen: revocations.generation }, JWT_SECRET, {
+    const value = jwt.sign({ username: req.user.username, typ: 'media', sid: req.user.sid, iatMs: Date.now() }, JWT_SECRET, {
       expiresIn: `${MEDIA_HEURES}h`, algorithm: 'HS256',
     })
     res.cookie(MEDIA_COOKIE, value, { ...mediaCookieOptions(req), maxAge: MEDIA_HEURES * 3600 * 1000 })
@@ -482,8 +487,9 @@ export async function createApp() {
   // efface le cookie.
   app.post('/api/auth/logout', (req, res) => {
     try {
-      const session = jwt.verify(readCookie(req, SESSION_COOKIE) ?? '', JWT_SECRET, { algorithms: ['HS256'] })
-      if (session.typ === 'session') revocations.revoke(session.jti, session.exp)
+      const cookieBrut = readCookie(req, SESSION_COOKIE) ?? ''
+      const session = jwt.verify(cookieBrut, JWT_SECRET, { algorithms: ['HS256'] })
+      if (session.typ === 'session') revocations.revoke(sessionIdOf(session, cookieBrut), session.exp)
     } catch { /* pas de cookie valide : rien à révoquer */ }
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
     res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))

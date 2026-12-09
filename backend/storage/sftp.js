@@ -133,7 +133,14 @@ export class SFTPStorage {
     const tmp = `${final}.tmp`
     await this._withClient(async c => {
       await c.put(Buffer.from(content, 'utf8'), tmp)
-      await c.rename(tmp, final)
+      // Le renommage SFTP classique refuse d'écraser un fichier existant (OpenSSH) : posix-rename remplace d'un coup.
+      // Un serveur qui ne l'a pas : on supprime puis on renomme (très brève absence du fichier, qui se relit à vide).
+      try {
+        await c.posixRename(tmp, final)
+      } catch {
+        await c.delete(final).catch(() => {})
+        await c.rename(tmp, final)
+      }
     })
   }
 }

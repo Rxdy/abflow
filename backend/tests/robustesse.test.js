@@ -5,6 +5,7 @@ import path from 'node:path'
 import request from 'supertest'
 import { makeTestApp } from './helpers/testApp.js'
 import { safeName } from '../app.js'
+import { LocalStorage } from '../storage/local.js'
 
 // Régressions de l'audit de sécurité : une requête malformée ne doit jamais arrêter le serveur ni fuiter de détail.
 describe('robustesse', () => {
@@ -49,16 +50,19 @@ describe('robustesse', () => {
     assert.deepEqual(res.body, { error: 'Requête invalide' })
   })
 
-  test('erreur imprévue dans une route : 500 générique, le serveur continue de répondre', async () => {
-    const orig = ctx.app._router // la route de santé doit répondre avant et après
-    assert.ok(orig)
-    const avant = await request(ctx.app).get('/api/health')
-    assert.equal(avant.status, 200)
-    // un nom de fichier non texte dans le corps d'un partage
-    const res = await request(ctx.app).post('/api/share').set(auth()).send({ filename: 42 })
-    assert.equal(res.status, 400)
-    const apres = await request(ctx.app).get('/api/health')
-    assert.equal(apres.status, 200)
+  test('erreur imprévue dans une route async : 500 générique sans détail interne, le serveur continue de répondre', async (t) => {
+    // Le stockage échoue (disque, réseau SFTP…) avec un message qui contient un chemin : rien ne doit en sortir.
+    t.mock.method(LocalStorage.prototype, 'exists', () => { throw new Error("ENOENT: '/uploads/secret/chemin'") })
+    const res = await request(ctx.app).get('/api/images/photo.jpg').set(auth())
+    assert.equal(res.status, 500)
+    assert.deepEqual(res.body, { error: 'Erreur interne' })
+    assert.doesNotMatch(JSON.stringify(res.body), /uploads|ENOENT|secret/)
+    // même chose pour une promesse rejetée (route async) sur une route d'écriture
+    const sup = await request(ctx.app).delete('/api/images/photo.jpg').set(auth())
+    assert.equal(sup.status, 500)
+    t.mock.restoreAll()
+    // le serveur répond toujours, et la compteur de connexion n'a pas été remis à zéro par un arrêt
+    assert.equal((await request(ctx.app).get('/api/health')).status, 200)
   })
 
   test('safeName refuse dossiers, points initiaux, octets nuls et valeurs non texte', () => {

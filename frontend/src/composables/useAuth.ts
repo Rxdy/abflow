@@ -92,7 +92,10 @@ export function useAuth() {
   /** Coupe tous les accès (cet appareil et les autres) : il faut ensuite se reconnecter avec le mot de passe partout. */
   async function logoutAll(): Promise<void> {
     await ensureFreshToken()
-    try { await fetch('/api/auth/logout-all', { method: 'POST', headers: authHeaders() }) } catch { /* hors ligne */ }
+    // Si le serveur n'a pas confirmé (jeton refusé, panne, hors ligne), on ne fait pas croire que tout est coupé :
+    // l'erreur remonte, et on reste connecté ici.
+    const res = await fetch('/api/auth/logout-all', { method: 'POST', headers: authHeaders() })
+    if (res.status !== 204) throw new Error('La déconnexion de tous les appareils a échoué')
     await logout()
   }
 

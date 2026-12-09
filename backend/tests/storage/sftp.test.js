@@ -82,10 +82,20 @@ describe('SFTPStorage', () => {
 
   test('writeTextFile écrit un fichier temporaire UTF-8 puis le renomme (écriture atomique)', async () => {
     const put = mock.method(SFTPClient.prototype, 'put', async () => {})
-    const rename = mock.method(SFTPClient.prototype, 'rename', async () => {})
+    const rename = mock.method(SFTPClient.prototype, 'posixRename', async () => {})
     await storage.writeTextFile('.meta.json', '{"a":1}')
     assert.equal(put.mock.calls[0].arguments[1], '/remote/uploads/.meta.json.tmp')
     assert.equal(Buffer.isBuffer(put.mock.calls[0].arguments[0]), true)
+    assert.deepEqual(rename.mock.calls[0].arguments, ['/remote/uploads/.meta.json.tmp', '/remote/uploads/.meta.json'])
+  })
+
+  test('writeTextFile : sans posix-rename, supprime l’ancien fichier puis renomme (le renommage classique n’écrase pas)', async () => {
+    mock.method(SFTPClient.prototype, 'put', async () => {})
+    mock.method(SFTPClient.prototype, 'posixRename', async () => { throw new Error('non supporté') })
+    const supprime = mock.method(SFTPClient.prototype, 'delete', async () => {})
+    const rename = mock.method(SFTPClient.prototype, 'rename', async () => {})
+    await storage.writeTextFile('.meta.json', '{"a":1}')
+    assert.equal(supprime.mock.calls[0].arguments[0], '/remote/uploads/.meta.json')
     assert.deepEqual(rename.mock.calls[0].arguments, ['/remote/uploads/.meta.json.tmp', '/remote/uploads/.meta.json'])
   })
 
