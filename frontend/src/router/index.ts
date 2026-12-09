@@ -1,4 +1,4 @@
-import { ensureFreshToken } from '../composables/useAuth'
+import { ensureFreshToken, ensureMediaCookie } from '../composables/useAuth'
 import { createRouter, createWebHistory } from 'vue-router'
 import LoginView from '../views/LoginView.vue'
 import TimelineView from '../views/TimelineView.vue'
@@ -50,6 +50,7 @@ router.beforeEach(async (to) => {
   // Jeton absent ou presque expiré : le cookie de session (un an, prolongé à chaque usage) en redonne un.
   const connecte = await ensureFreshToken()
   if (!connecte) localStorage.removeItem('auth_token')
+  else await ensureMediaCookie() // avant l'affichage des photos : leurs adresses ne portent alors aucun jeton
   if (to.meta.requiresAuth && !connecte) return { name: 'login' }
   if (to.meta.requiresGuest && connecte) return { name: 'upload' }
   return true

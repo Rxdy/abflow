@@ -11,21 +11,27 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# alpine + apk nodejs plutôt que l'image officielle node:20-alpine — celle-ci
+# alpine + apk nodejs (Node 24 LTS sur Alpine 3.24) plutôt que l'image officielle node:24-alpine — celle-ci
 # embarque yarn (jamais utilisé ici) et pèse ~210 Mo pour cette app ; cette base
 # fait ~118 Mo pour un résultat fonctionnellement identique (vérifié : login
 # bcrypt+JWT, ssh2-sftp-client se chargent correctement). npm n'est pas
 # nécessaire à l'exécution, seulement node.
+# Les deux étapes sont sur la même version d'Alpine, donc sur le même Node. Alpine 3.19 (Node 20) n'était plus
+# maintenue : plus aucun correctif de sécurité. Pour épingler par empreinte : `alpine:3.24@sha256:…`.
 FROM alpine:3.24
 RUN apk add --no-cache nodejs && \
     addgroup -g 1000 app && \
-    adduser -D -u 1000 -G app app
+    adduser -D -u 1000 -G app app && \
+    mkdir /data && chown app:app /data
+# État des sessions révoquées : un dossier à part, jamais celui des photos (sinon il serait lisible par les routes de
+# fichiers). Un volume nommé monté ici garde cet état d'un déploiement à l'autre (voir docker-compose.prod.yml).
+ENV DATA_DIR=/data
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 # package.json doit rester dans l'image finale, pas juste dans le stage de
 # build : c'est lui qui porte "type": "module", sans quoi node interprète les
 # `import` de app.js/server.js comme du CommonJS et plante au démarrage.
-COPY package.json server.js app.js ./
+COPY package.json server.js app.js revocations.js ./
 COPY storage/ ./storage/
 # uid 1000 — même utilisateur que celui qui possède ~/abflow/uploads sur le Pi
 # (bind mount), donc les écritures marchent sans avoir à toucher aux permissions
