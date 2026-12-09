@@ -1,7 +1,7 @@
 import { jeton } from '../helpers/jeton'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
-import { useAuth } from '../../src/composables/useAuth'
+import { useAuth, ensureMediaCookie, mediaCookie } from '../../src/composables/useAuth'
 import { useApi } from '../../src/composables/useApi'
 import { setupWithRouter } from '../helpers/withRouter'
 
@@ -158,6 +158,48 @@ describe('useApi', () => {
 
     fetchMock.mockResolvedValueOnce({ ok: false, status: 404 })
     await expect(api.renameFile('ghost.jpg', 'x')).rejects.toThrow('Erreur renommage')
+  })
+
+  it('mediaUrl ne met aucun jeton dans l’adresse quand le serveur a posé le cookie de média', async () => {
+    const { auth, api } = setup()
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ token: jeton('media') }) })
+    await auth.login('admin', 'secret')
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 204 })
+    await ensureMediaCookie()
+
+    expect(mediaCookie.value).toBe(true)
+    expect(api.mediaUrl('/uploads/photo.jpg')).toBe('/uploads/photo.jpg')
+    const appel = fetchMock.mock.calls.at(-1)!
+    expect(appel[0]).toBe('/api/auth/media-cookie')
+    expect(appel[1].headers.Authorization).toBe(`Bearer ${jeton('media')}`)
+  })
+
+  it('mediaUrl retombe sur le jeton dans l’adresse si le serveur ne connaît pas encore le cookie de média (déploiement en deux temps)', async () => {
+    const { auth, api } = setup()
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ token: jeton('media') }) })
+    await auth.login('admin', 'secret')
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404 })
+    await ensureMediaCookie()
+
+    expect(mediaCookie.value).toBe(false)
+    expect(api.mediaUrl('/uploads/photo.jpg')).toBe(`/uploads/photo.jpg?token=${jeton('media')}`)
+  })
+
+  it('le cookie de média n’est redemandé qu’au bout de 30 minutes, et pas hors connexion', async () => {
+    const { auth } = setup()
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ token: jeton('media') }) })
+    await auth.login('admin', 'secret')
+    fetchMock.mockResolvedValue({ ok: true, status: 204 })
+    await ensureMediaCookie()
+    const appels = fetchMock.mock.calls.length
+    await ensureMediaCookie()
+    expect(fetchMock.mock.calls.length).toBe(appels)
+
+    await auth.logout()
+    fetchMock.mockClear()
+    await ensureMediaCookie()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(mediaCookie.value).toBe(false)
   })
 
   it('mediaUrl appends the token as a query param so <img>/<video> tags can authenticate', async () => {

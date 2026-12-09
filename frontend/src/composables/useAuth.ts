@@ -14,6 +14,24 @@ function expiration(jeton: string | null): number {
 
 let renouvellement: Promise<boolean> | null = null
 
+// Cookie de média : <img>, <video> et <iframe> ne peuvent pas envoyer d'en-tête, donc le serveur dépose un cookie
+// (httpOnly, limité à /uploads, 2 h) qui n'ouvre que la lecture des fichiers. Tant qu'il est posé, les adresses des
+// médias ne contiennent aucun secret. Vrai seulement si le serveur l'a accepté (un serveur plus ancien répond 404).
+export const mediaCookie = ref(false)
+let mediaCookieAt = 0
+const MEDIA_RENOUVELLEMENT_MS = 30 * 60 * 1000
+
+/** Demande (ou renouvelle, au plus toutes les 30 min) le cookie de média. Sans effet hors connexion. */
+export async function ensureMediaCookie(): Promise<void> {
+  if (!token.value) { mediaCookie.value = false; return }
+  if (Date.now() - mediaCookieAt < MEDIA_RENOUVELLEMENT_MS) return
+  mediaCookieAt = Date.now() // même en cas d'échec : pas de nouvel essai avant 30 min
+  try {
+    const res = await fetch('/api/auth/media-cookie', { method: 'POST', headers: { Authorization: `Bearer ${token.value}` } })
+    mediaCookie.value = res.status === 204
+  } catch { /* hors ligne : on garde l'état actuel */ }
+}
+
 /**
  * Renouvelle le jeton d'accès (24 h) grâce au cookie de session du navigateur, valable un an et prolongé à
  * chaque usage : on n'a pas à retaper le mot de passe. Faux s'il n'y a pas de session valide.
@@ -56,11 +74,14 @@ export function useAuth() {
     if (!res.ok) throw new Error(data.error ?? 'Login failed')
     token.value = data.token!
     localStorage.setItem('auth_token', data.token!)
+    mediaCookieAt = 0 // nouvelle connexion : cookie de média à redemander (au premier passage du garde de navigation)
     await router.push({ name: 'files' })
   }
 
   async function logout(expired = false): Promise<void> {
     token.value = null
+    mediaCookie.value = false
+    mediaCookieAt = 0
     localStorage.removeItem('auth_token')
     // Efface aussi le cookie de session, et attend que ce soit fait : sinon le garde de navigation le
     // réutiliserait aussitôt pour reconnecter la personne qui vient de se déconnecter.
