@@ -10,6 +10,8 @@ services:
       - UPLOADS_DIR=/uploads
     volumes:
       - ${UPLOADS_PATH:-./uploads}:/uploads
+      # Sessions révoquées (déconnexion) : sans ce volume elles redeviennent valables à chaque déploiement
+      - abflow-data:/data
     labels:
       - com.centurylinklabs.watchtower.enable=true
     networks:
@@ -32,6 +34,9 @@ services:
     networks:
       - default
       - web
+
+volumes:
+  abflow-data: {}
 
 networks:
   default: {}

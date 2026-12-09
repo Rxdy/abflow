@@ -21,7 +21,11 @@ RUN npm ci --omit=dev && npm cache clean --force
 FROM alpine:3.24
 RUN apk add --no-cache nodejs && \
     addgroup -g 1000 app && \
-    adduser -D -u 1000 -G app app
+    adduser -D -u 1000 -G app app && \
+    mkdir /data && chown app:app /data
+# État des sessions révoquées : un dossier à part, jamais celui des photos (sinon il serait lisible par les routes de
+# fichiers). Un volume nommé monté ici garde cet état d'un déploiement à l'autre (voir docker-compose.prod.yml).
+ENV DATA_DIR=/data
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 # package.json doit rester dans l'image finale, pas juste dans le stage de

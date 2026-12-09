@@ -26,7 +26,7 @@ describe('connexion persistante (cookie de session)', () => {
     assert.match(c, /SameSite=Strict/i)
     assert.match(c, /Path=\/api\/auth/)
     const maxAge = Number(/Max-Age=(\d+)/i.exec(c)[1])
-    assert.equal(maxAge, 365 * 24 * 3600)
+    assert.equal(maxAge, 90 * 24 * 3600) // renouvelé à chaque usage, 90 jours sans usage
   })
 
   test('le jeton d\'accès reste renvoyé dans la réponse (compatibilité)', () => {

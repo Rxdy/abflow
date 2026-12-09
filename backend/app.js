@@ -11,6 +11,7 @@ import { randomUUID, randomBytes, createHash, createHmac } from 'crypto'
 import { imageSize } from 'image-size'
 import exifr from 'exifr'
 import { createStorage } from './storage/index.js'
+import { Revocations } from './revocations.js'
 
 // ── File type helpers ────────────────────────────────────────────────────────
 const FILE_TYPES = {
@@ -313,14 +314,17 @@ export async function createApp() {
 
   // ── Session persistante (cookie) ────────────────────────────────────────────
   // Le jeton d'accès dure 24 h. Pour que les utilisateurs n'aient pas à retaper leur mot de passe, la connexion
-  // dépose aussi un cookie de session, très long (un an par défaut, renouvelé à chaque usage : tant qu'on se
-  // sert d'abflow il ne s'arrête jamais). Il est httpOnly (illisible par le JavaScript de la page), SameSite=Strict
-  // et n'est envoyé qu'aux routes /api/auth : il ne sert qu'à renouveler le jeton d'accès, jamais à accéder aux
-  // fichiers. Changer AUTH_PASSWORD ou JWT_SECRET déconnecte tout le monde ; « Déconnexion » l'efface.
+  // dépose aussi un cookie de session, renouvelé à chaque usage (90 jours sans usage par défaut) mais jamais au-delà
+  // d'un an depuis la connexion : un cookie volé ne donne pas un accès éternel. Il est httpOnly (illisible par le
+  // JavaScript de la page), SameSite=Strict et n'est envoyé qu'aux routes /api/auth : il ne sert qu'à renouveler le
+  // jeton d'accès, jamais à accéder aux fichiers. Changer AUTH_PASSWORD ou JWT_SECRET déconnecte tout le monde ;
+  // « Déconnexion » révoque cette session, « Déconnecter tous les appareils » toutes (voir revocations.js).
   const SESSION_COOKIE = 'abflow_session'
   const SESSION_PATH = '/api/auth'
   // Les navigateurs plafonnent un cookie à 400 jours.
-  const SESSION_DAYS = Math.min(Math.max(parseInt(process.env.SESSION_DAYS, 10) || 365, 1), 400)
+  const SESSION_DAYS = Math.min(Math.max(parseInt(process.env.SESSION_DAYS, 10) || 90, 1), 400)
+  const SESSION_MAX_DAYS = Math.min(Math.max(parseInt(process.env.SESSION_MAX_DAYS, 10) || 365, SESSION_DAYS), 400)
+  const revocations = new Revocations(process.env.DATA_DIR ?? '/data')
   const SESSION_VERSION = createHmac('sha256', JWT_SECRET).update(AUTH_PASS).digest('hex').slice(0, 16)
 
   function readCookie(req, name) {
@@ -339,11 +343,19 @@ export async function createApp() {
     return { httpOnly: true, sameSite: 'strict', secure, path: SESSION_PATH }
   }
 
-  function setSessionCookie(req, res, username) {
-    const value = jwt.sign({ username, typ: 'session', pv: SESSION_VERSION }, JWT_SECRET, {
-      expiresIn: `${SESSION_DAYS}d`, algorithm: 'HS256',
+  // `sid` identifie la session (pour la révoquer), `born` est l'heure de la connexion d'origine (secondes) : le cookie
+  // est renouvelé à chaque usage mais s'arrête au plus tard SESSION_MAX_DAYS après elle.
+  function setSessionCookie(req, res, username, { sid, born }) {
+    const restant = born + SESSION_MAX_DAYS * 86400 - Math.floor(Date.now() / 1000)
+    const secondes = Math.max(Math.min(SESSION_DAYS * 86400, restant), 1)
+    const value = jwt.sign({ username, typ: 'session', pv: SESSION_VERSION, jti: sid, born, gen: revocations.generation }, JWT_SECRET, {
+      expiresIn: secondes, algorithm: 'HS256',
     })
-    res.cookie(SESSION_COOKIE, value, { ...cookieOptions(req), maxAge: SESSION_DAYS * 24 * 60 * 60 * 1000 })
+    res.cookie(SESSION_COOKIE, value, { ...cookieOptions(req), maxAge: secondes * 1000 })
+  }
+
+  function signAccessToken(username, sid) {
+    return jwt.sign({ username, typ: 'access', sid, gen: revocations.generation }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
   }
 
   // ── Auth middlewares ─────────────────────────────────────────────────────────
@@ -356,7 +368,9 @@ export async function createApp() {
     // Le jeton de session (cookie, très longue durée) ne sert qu'à en obtenir un nouveau : jamais accepté ici.
     try {
       const user = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] })
-      if (user.typ === 'session') throw new Error('session token')
+      // Liste blanche : un jeton d'accès, ou un ancien jeton sans type. Jamais un cookie de session ni un jeton de média.
+      if (user.typ !== undefined && user.typ !== 'access') throw new Error('type de jeton refusé')
+      if (revocations.isRevoked({ gen: user.gen, sid: user.sid })) throw new Error('session révoquée')
       req.user = user
       next()
     }
@@ -412,9 +426,9 @@ export async function createApp() {
     const validPass = await bcrypt.compare(password, AUTH_HASH)
     if (!validUser || !validPass)
       return res.status(401).json({ error: 'Invalid credentials' })
-    const token = jwt.sign({ username }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
-    setSessionCookie(req, res, username)
-    res.json({ token })
+    const sid = randomUUID()
+    setSessionCookie(req, res, username, { sid, born: Math.floor(Date.now() / 1000) })
+    res.json({ token: signAccessToken(username, sid) })
   })
 
   // Renouvelle le jeton d'accès à partir du cookie de session (et prolonge le cookie). Sans cookie valide : 401.
@@ -424,16 +438,33 @@ export async function createApp() {
       if (session.typ !== 'session' || session.pv !== SESSION_VERSION || session.username !== AUTH_USER) {
         throw new Error('session invalide')
       }
-      setSessionCookie(req, res, session.username)
-      res.json({ token: jwt.sign({ username: session.username }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' }) })
+      if (revocations.isRevoked({ gen: session.gen, sid: session.jti })) throw new Error('session révoquée')
+      // Un cookie d'avant ce correctif n'a ni identifiant ni date d'origine : on lui en donne (sa date d'émission).
+      const born = Number.isInteger(session.born) ? session.born : session.iat
+      if (Date.now() / 1000 - born > SESSION_MAX_DAYS * 86400) throw new Error('session trop ancienne')
+      const sid = session.jti ?? randomUUID()
+      setSessionCookie(req, res, session.username, { sid, born })
+      res.json({ token: signAccessToken(session.username, sid) })
     } catch {
       res.clearCookie(SESSION_COOKIE, cookieOptions(req))
       res.status(401).json({ error: 'No valid session' })
     }
   })
 
-  // Déconnexion : efface le cookie de session.
+  // Déconnexion : révoque cette session (son cookie et ses jetons ne marchent plus, même s'ils ont été copiés) et
+  // efface le cookie.
   app.post('/api/auth/logout', (req, res) => {
+    try {
+      const session = jwt.verify(readCookie(req, SESSION_COOKIE) ?? '', JWT_SECRET, { algorithms: ['HS256'] })
+      if (session.typ === 'session') revocations.revoke(session.jti, session.exp)
+    } catch { /* pas de cookie valide : rien à révoquer */ }
+    res.clearCookie(SESSION_COOKIE, cookieOptions(req))
+    res.status(204).end()
+  })
+
+  // Déconnecte tous les appareils, celui-ci compris : cookies et jetons émis jusqu'ici ne marchent plus.
+  app.post('/api/auth/logout-all', jwtAuth, (req, res) => {
+    revocations.revokeAll()
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
     res.status(204).end()
   })

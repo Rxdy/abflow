@@ -53,6 +53,15 @@
       </div>
     </div>
 
+    <div class="settings-content">
+      <h2 class="sessions-title">Sessions</h2>
+      <p class="page-sub">
+        Appareil perdu ou volé ? Coupe tous les accès d'un coup : il faudra se reconnecter avec le mot de
+        passe partout, y compris ici.
+      </p>
+      <button class="btn-danger" @click="doLogoutAll">Déconnecter tous les appareils</button>
+    </div>
+
     <!-- Reveal the plaintext key once, right after creation -->
     <Teleport to="body">
       <div v-if="revealedKey" class="dialog-overlay">
@@ -99,9 +108,15 @@
 import { ref, onMounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useApi } from '../composables/useApi'
+import { useAuth } from '../composables/useAuth'
 import type { ApiKey, ApiKeyCreated } from '../types'
 
 const { getApiKeys, createApiKey, deleteApiKey } = useApi()
+const { logoutAll } = useAuth()
+
+async function doLogoutAll() {
+  if (window.confirm('Déconnecter tous les appareils ? Il faudra se reconnecter partout.')) await logoutAll()
+}
 
 const keys         = ref<ApiKey[]>([])
 const loading      = ref(true)
@@ -273,6 +288,7 @@ onMounted(loadKeys)
   white-space: nowrap;
 }
 
+.sessions-title { margin: 2rem 0 .5rem; font-size: 1rem; font-weight: 600; color: #e2e8f0; }
 .btn-danger {
   flex: 1; display: flex; align-items: center; justify-content: center; gap: .375rem;
   padding: .75rem; background: #dc2626; border: none; border-radius: .75rem;
