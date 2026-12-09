@@ -11,11 +11,13 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# alpine + apk nodejs plutôt que l'image officielle node:20-alpine — celle-ci
+# alpine + apk nodejs (Node 24 LTS sur Alpine 3.24) plutôt que l'image officielle node:24-alpine — celle-ci
 # embarque yarn (jamais utilisé ici) et pèse ~210 Mo pour cette app ; cette base
 # fait ~118 Mo pour un résultat fonctionnellement identique (vérifié : login
 # bcrypt+JWT, ssh2-sftp-client se chargent correctement). npm n'est pas
 # nécessaire à l'exécution, seulement node.
+# Les deux étapes sont sur la même version d'Alpine, donc sur le même Node. Alpine 3.19 (Node 20) n'était plus
+# maintenue : plus aucun correctif de sécurité. Pour épingler par empreinte : `alpine:3.24@sha256:…`.
 FROM alpine:3.24
 RUN apk add --no-cache nodejs && \
     addgroup -g 1000 app && \
