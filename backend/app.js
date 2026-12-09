@@ -358,6 +358,16 @@ export async function createApp() {
     return jwt.sign({ username, typ: 'access', sid, gen: revocations.generation }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
   }
 
+  // ── Cookie de média ─────────────────────────────────────────────────────────
+  // <img>, <video> et <iframe> ne peuvent pas envoyer d'en-tête Authorization. Plutôt que de mettre le jeton d'accès
+  // (24 h, tous les droits) dans l'adresse de chaque média, on dépose un cookie httpOnly, SameSite=Strict, limité au
+  // chemin /uploads, qui ne donne que la lecture des fichiers : un lien copié ne contient plus rien de secret, et
+  // l'adresse reste stable (donc le cache du navigateur sert).
+  const MEDIA_COOKIE = 'abflow_media'
+  const MEDIA_PATH = '/uploads'
+  const MEDIA_HEURES = 2
+  const mediaCookieOptions = (req) => ({ ...cookieOptions(req), path: MEDIA_PATH })
+
   // ── Auth middlewares ─────────────────────────────────────────────────────────
   function jwtAuth(req, res, next) {
     const h = req.headers.authorization
@@ -404,6 +414,14 @@ export async function createApp() {
   const URL_TOKEN_JUSQUA = process.env.ACCEPT_URL_TOKEN === 'false' ? 0 : Date.now() + 24 * 60 * 60 * 1000
   function uploadAuth(req, res, next) {
     if (req.headers.authorization?.startsWith('Bearer ') || req.headers['x-api-key']) return anyAuth(req, res, next)
+    // Cookie de média : la voie normale pour les pages d'abflow.
+    const cookie = readCookie(req, MEDIA_COOKIE)
+    if (cookie) {
+      try {
+        const media = jwt.verify(cookie, JWT_SECRET, { algorithms: ['HS256'] })
+        if (media.typ === 'media' && !revocations.isRevoked({ gen: media.gen, sid: media.sid })) return next()
+      } catch { /* cookie expiré ou invalide : on essaie les autres moyens, sinon 401 */ }
+    }
     if (typeof req.query.token === 'string' && req.query.token && Date.now() < URL_TOKEN_JUSQUA) {
       req.headers.authorization = `Bearer ${req.query.token}`
       return jwtAuth(req, res, next)
@@ -451,6 +469,15 @@ export async function createApp() {
     }
   })
 
+  // Dépose le cookie de média (voir plus haut) pour l'utilisateur connecté ; le frontend le renouvelle avant l'échéance.
+  app.post('/api/auth/media-cookie', jwtAuth, (req, res) => {
+    const value = jwt.sign({ username: req.user.username, typ: 'media', sid: req.user.sid, gen: revocations.generation }, JWT_SECRET, {
+      expiresIn: `${MEDIA_HEURES}h`, algorithm: 'HS256',
+    })
+    res.cookie(MEDIA_COOKIE, value, { ...mediaCookieOptions(req), maxAge: MEDIA_HEURES * 3600 * 1000 })
+    res.status(204).end()
+  })
+
   // Déconnexion : révoque cette session (son cookie et ses jetons ne marchent plus, même s'ils ont été copiés) et
   // efface le cookie.
   app.post('/api/auth/logout', (req, res) => {
@@ -459,6 +486,7 @@ export async function createApp() {
       if (session.typ === 'session') revocations.revoke(session.jti, session.exp)
     } catch { /* pas de cookie valide : rien à révoquer */ }
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
+    res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))
     res.status(204).end()
   })
 
@@ -466,6 +494,7 @@ export async function createApp() {
   app.post('/api/auth/logout-all', jwtAuth, (req, res) => {
     revocations.revokeAll()
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
+    res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))
     res.status(204).end()
   })
 

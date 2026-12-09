@@ -1,13 +1,14 @@
-import { useAuth, ensureFreshToken, refreshSession } from './useAuth'
+import { useAuth, ensureFreshToken, refreshSession, mediaCookie } from './useAuth'
 import type { ApiKey, ApiKeyCreated, FileEntry, ImagesResponse, Stats } from '../types'
 
 export function useApi() {
   const { authHeaders, logout, token } = useAuth()
 
-  // <img>/<video>/<audio>/<iframe> ne peuvent pas envoyer l'en-tête Authorization —
-  // le token est passé en query param, accepté par le backend sur /uploads/:filename.
+  // <img>/<video>/<audio>/<iframe> ne peuvent pas envoyer l'en-tête Authorization : le serveur dépose un cookie de
+  // média, et l'adresse reste alors nue (aucun secret dedans, cache du navigateur stable). Seul un serveur plus ancien,
+  // sans ce cookie, oblige encore à passer le jeton dans l'adresse ; ce repli disparaît après la transition.
   function mediaUrl(url: string): string {
-    if (!token.value) return url
+    if (!token.value || mediaCookie.value) return url
     return `${url}${url.includes('?') ? '&' : '?'}token=${token.value}`
   }
 
