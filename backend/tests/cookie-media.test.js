@@ -84,6 +84,11 @@ describe('cookie de média', () => {
     assert.equal((await request(ctx.app).get(`/uploads/${filename}`).set('Cookie', media)).status, 401)
   })
 
+  test('la déconnexion demande au navigateur de vider son cache (photos sur un appareil partagé)', async () => {
+    const res = await request(ctx.app).post('/api/auth/logout')
+    assert.equal(res.headers['clear-site-data'], '"cache"')
+  })
+
   test('la clé API continue de marcher en en-tête, et le jeton Bearer aussi', async () => {
     assert.equal((await request(ctx.app).get(`/uploads/${filename}`).set(auth)).status, 200)
     const cle = (await request(ctx.app).post('/api/keys').set(auth).send({ name: 'k' })).body.key

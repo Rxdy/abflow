@@ -487,6 +487,8 @@ export async function createApp() {
     } catch { /* pas de cookie valide : rien à révoquer */ }
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
     res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))
+    // Vide le cache du navigateur pour ce site : les photos vues ne restent pas lisibles sur un appareil partagé.
+    res.setHeader('Clear-Site-Data', '"cache"')
     res.status(204).end()
   })
 
@@ -495,6 +497,7 @@ export async function createApp() {
     revocations.revokeAll()
     res.clearCookie(SESSION_COOKIE, cookieOptions(req))
     res.clearCookie(MEDIA_COOKIE, mediaCookieOptions(req))
+    res.setHeader('Clear-Site-Data', '"cache"')
     res.status(204).end()
   })
 
