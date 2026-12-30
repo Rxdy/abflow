@@ -5,7 +5,7 @@
 # l'addon optionnel de ssh2, échoue silencieusement à se compiler faute de
 # toolchain dans l'image et retombe sur son fallback pur JS — vérifié, aucun
 # fichier .node dans node_modules après install).
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS build
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS build
 RUN apk add --no-cache nodejs npm
 WORKDIR /app
 COPY package*.json ./
@@ -18,7 +18,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 # nécessaire à l'exécution, seulement node.
 # Les deux étapes sont sur la même version d'Alpine, donc sur le même Node. Alpine 3.19 (Node 20) n'était plus
 # maintenue : plus aucun correctif de sécurité. Pour épingler par empreinte : `alpine:3.24@sha256:…`.
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache nodejs && \
     addgroup -g 1000 app && \
     adduser -D -u 1000 -G app app && \
